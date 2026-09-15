@@ -1,0 +1,289 @@
+# Zillow Applications → Mr. Joe + applicant follow-up — Plan rev.2 (discovery DONE, decisions DONE 2026-09-15)
+
+**Goal:** On every scrape, the app pulls every rental application submitted on Zillow, with the
+fields the applicant filled in. It stores each scrape as a snapshot on a new dashboard tab
+("Zillow Applications") and diffs it against what we already have. Only applications it has
+never seen trigger texts, all sent through **Text-Em-All** (Ghem number 119107):
+1. **Mr. Joe** (`sms_relay.forward_to` = +17735621795) gets one message with the applicant's
+   answers.
+2. **The applicant** gets a follow-up text.
+3. When a **co-applicant** submits later on an application Joe already got, Joe gets a short
+   follow-up and the co-applicant gets the applicant follow-up.
+
+## Owner decisions (2026-09-15) — these are the law
+- **D1 Channel = Text-Em-All** API broadcasts (`sendBroadcastViaApi`, custom message, from
+  119107). Ghem's number allows **1,600 chars** per broadcast (`BroadcastCharacterCountMax`).
+- **D2 Backlog:** the ~94 applications that already exist are stored as `baseline`. They're
+  visible in the tab and **nobody is texted** for them. Each row has a manual "Send to Joe"
+  button.
+- **D3 Follow-ups = both:** Joe gets co-applicant follow-ups, and every new applicant (including
+  co-applicants) gets a follow-up text.
+- **D4 No texting limits** on this lane. No per-hour/day/month caps. Its broadcasts must **not**
+  count toward any existing ceiling either (`zillow.max_broadcasts_per_day`, the poll driver's
+  sent+ambiguous ceiling, `textemall.monthly_fire_cap` / `TextEmAllFire`). So the new lane
+  never writes `TextEmAllBatch` or `TextEmAllFire` rows. It has its own tables.
+- **D5 No Zillow ID verification.** Summary fields only; `getApplicantDetails` is out of scope,
+  and so are screening reports.
+- **D6 (owner, on interrupt): do NOT touch the relays that already work.**
+  - Zero behavior change to the leads broadcast, the individual caller/texter lane, the
+    Messages.app relay, Telnyx, and the existing (OFF) leads-based applicant segment in
+    `zillow-auto.ts` (`textemall.applicant_relay_enabled`, `excludeApplicants`).
+  - This lane is purely **additive**. An applicant texted by both the old segment (if ever
+    turned on) and this lane is acceptable.
+  - Allowed touch points on shared code: one call site in the poll cycle (M4), behind this
+    lane's own off-by-default config, wrapped so nothing it throws can reach the leads segment.
+    Plus a new sidebar entry. `sendBroadcastViaApi` / `probeRecentBroadcasts` are **called**, not
+    modified.
+
+---
+
+## M0 — Discovery (DONE — live-probed through the signed-in Safari tab)
+
+No page scraping is needed: Zillow's own applications web app (`applications-landlord-web`,
+a Next.js app) talks to a JSON API. We can call it the same way `zillow-extract.ts` already calls
+`leadManagementTable`, with a same-origin `fetch` from the existing rental-manager tab. There is
+no navigation and we never handle credentials.
+
+**Base:** `https://www.zillow.com/rental/capps/api/web/landlord/v1/applications/…`
+(the client's `contextPath` is `/capps` and `prefixUrl` is `/rental`; `/capps/…` alone returns
+the HTML search page). All are `GET` with query params, and the session cookie is the only auth.
+
+| Call | Params | Returns | Status |
+|---|---|---|---|
+| `/rental-manager-api/api/web/v1/users/properties/list` | — | 7 listings (`listingAlias`, `isActive`, address, status) | ✅ 200 |
+| `…/getActiveApplications` | `listingAlias` | `{total, applications:[{id, status, isViewed, applicants:[{firstName, middleName, lastName, applicantStatus, submittedDateTime}]}]}` | ✅ 200 |
+| `…/getArchivedApplications` | `listingAlias` | same shape (1 archived on the probed listing) | ✅ 200 |
+| `…/getApplicationStatus` | `listingAlias, applicationId` | `{overallStatus, statusTimestamps.submitted, submittedApplicantIds[], pendingCoapplicants[], invitedCoapplicants[], declineReasons[]}` | ✅ 200 |
+| `…/getApplicantSummary` | `listingAlias, applicationId, applicantUserId` | **the applicant's answers** (below) | ✅ 200 |
+| `…/getApplicantDetails` | same | full application | ⛔ `success:false` — **"Landlord is not ID verified"** |
+| `…/getGuarantorDetails` | same | guarantor info | not probed (same gate expected) |
+
+The bundle also lists write endpoints (`approveApplication`, `declineApplication`,
+`inviteToApply`, …). **The app must never call them.** The extractor only has a read allowlist.
+
+**Fields available today (`getApplicantSummary.response.answers`):**
+first/middle/last name · phone · email · `currentIncomes[]` (type + `monthlyAmountCents` +
+document ids) · pets (small/medium/large dogs, cats, other, description) · `isSmoker` ·
+`occupants` · `moveInDate` {y,m,d} + `isMoveInDateFlexible` · `backgroundReportComment` ·
+`creditReportComment` · plus `status` and `submittedTime`.
+
+**More fields after ID verification:** `getApplicantDetails` is where the rest of the form lives
+(residence and employment history, references, vehicles, etc.; exact shape unknown until
+unlocked). Zillow blocks it until the landlord account finishes Zillow's ID verification
+(`/rental-manager/applications/id-verification`).
+
+**Volume right now:** 2 active listings. One has 21 applications (19 unviewed), the other 73 (70
+unviewed). That's **94 existing applications**, which is why baseline seeding (M2) is mandatory.
+Otherwise the first run would text Joe 94 times.
+
+**Link already in our data:** every lead in the 3-minute `leadManagementTable` scrape with
+`statusLabel = APPLICATION RECEIVED` carries
+`nextStep.link.url = …/rental-manager/applications/<applicationId>?propertyId=<listingAlias>`.
+The existing poll therefore already sees new applications and can trigger an immediate fetch.
+
+**⚠ Side effect found:** reading an application appears to flip Zillow's `isViewed` flag (the
+one probed application reads `isViewed:true` afterward; 19 of its 21 siblings are still
+unviewed). Most likely cause: `getApplicantSummary`, which is what the "Review application" page
+calls. The design (M1) fetches each summary **once, only for applications we have not stored**.
+Zillow's "new" dots will clear as the app ingests applications, and the new tab plus Joe's text
+become the "new" signal. Confirm this at the M1 gate on one more application.
+
+---
+
+## M1 — Applications extractor (read-only, in-tab)
+`apps/server/src/services/zillow-applications-extract.ts`, modeled on `zillow-extract.ts` (same
+tab matching, page-state classification, chunked readback, error kinds, optional raw JSON audit
+copy under `.zillow/`). Don't modify `zillow-extract.ts`. If a helper needs sharing, copy it or
+export it without changing its behavior.
+- The in-page job gets `properties/list`, then for each **active** listing
+  `getActiveApplications`, then for each application `getApplicationStatus`.
+- Then **only for `(applicationId, applicantUserId)` pairs the caller passes in as unknown**, it
+  gets `getApplicantSummary`. Steady state is list/status calls only (the `isViewed` side effect
+  happens once per applicant).
+- A hard read allowlist of exactly the 4 paths used above. A unit test asserts that no write
+  endpoint (`approve`, `decline`, `invite`, `assign`, `create`, `update`, `set`) appears in the
+  generated JS.
+- Paging: `getActiveApplications` returned 73/73 unpaged. If a response ever reports
+  `total > applications.length`, record `partial:true` so the diff never treats a missing row as
+  gone.
+- Per-application failure isolation: a failed status or summary is recorded on that item and
+  doesn't sink the run.
+- Its own module-level `running` lock like the leads extractor. It's called from inside the
+  cycle mutex (M4), so it never takes `withGuiLock` itself around the Zillow tab. The TEA sends
+  in M3 use `withGuiLock` the way the existing lanes do.
+
+**Gate M1:**
+- vitest on the JS builder (allowlist, known-set skipping) and the parser, using **redacted**
+  fixtures shaped like the live probe (fake names and 312-555-01xx-style numbers are invalid
+  per repo gotchas, so use e.g. +13125550123 only in pure parser tests with no phone validation,
+  or real-format fake numbers).
+- A read-only live dry run from a throwaway script: 2 active listings, ~94 applications, and
+  summaries fetched only for a known-set of size N-1, so exactly **1** summary is read.
+
+## M2 — Storage + diff
+Additive Prisma migration only (`apps/server/prisma/migrations/<ts>_zillow_applications`):
+- `ZillowApplication`: `id`, `zillowApplicationId @unique`, `listingAlias`, `propertyText`,
+  `propertyId?`, `status`, `submittedAt?`, `applicants Json` (array of
+  `{applicantUserId, firstName, lastName, applicantStatus, submittedAt, phone?, email?, answers?, summaryFetchedAt?, applicantTextStatus?, applicantTextAt?}`),
+  `firstSeenAt`, `lastSeenAt`, `baseline Boolean`, `joeForwardStatus` (`pending|sending|sent|failed|ambiguous|skipped`),
+  `joeForwardedAt?`, `joeBroadcastId?`, `joeForwardError?`, `joeAttempts Int`, `lastScrapeId?`,
+  `createdAt`, `updatedAt`.
+- `ZillowApplicationEvent` (the send ledger): one row per intended send (`kind`: `joe_forward` |
+  `joe_coapplicant` | `applicant_followup`), `applicationId`, `applicantUserId?`, `phones Json`,
+  `message`, `status` (`pending|sent|failed|ambiguous`), `broadcastId?`, `attempts`, `error?`,
+  `createdAt`, `sentAt?`. A unique key on (`kind`, `applicationId`, `applicantUserId`) enforces
+  exactly-once at the DB level.
+- `ZillowApplicationScrape`: one row per scrape (`startedAt`, `finishedAt`, `status`,
+  `trigger` (`fast|sweep|manual`), `listings`, `found`, `newApps`, `newCoApplicants`,
+  `summariesFetched`, `sent`, `failed`, `partial`, `error?`, `rawJsonPath?`).
+- **Diff rules:**
+  - Unknown application id means **new app**.
+  - A known id with a new `submittedApplicantId` means **co-applicant added**.
+  - Status changes are recorded, never texted.
+  - Missing from a (non-partial) scrape means `lastSeenAt` goes stale; rows are never deleted.
+- **Baseline:** when `zillow.applications_baseline_at` is unset, the first successful scrape
+  stores everything with `baseline=true`, creates **no** events, and then stamps the key. After
+  that, anything new is non-baseline.
+
+**Gate M2:** real-DB tests with TEST_PREFIX isolation (the dev DB is shared with the live
+server, so clean up children before parents):
+- The same scrape twice gives 0 new.
+- One added app gives exactly 1 new, with events `joe_forward` + `applicant_followup` pending.
+- An added co-applicant gives `joe_coapplicant` + `applicant_followup` for that applicant.
+- A status flip gives 0 events.
+- The first run is all baseline with 0 events.
+- Concurrent double-ingest of the same id gives one row and one event per kind.
+
+## M3 — Messages + sending via Text-Em-All
+`apps/server/src/services/zillow-application-forward.ts`:
+- **Joe message** (≤ 1,600 chars; trim free-text comments first if over):
+  ```
+  New Zillow application — 5665 W 95th St, Oak Lawn
+  Name: First M. Last
+  Phone: (xxx) xxx-xxxx  Email: …
+  Submitted: Sep 15, 9:03 AM
+  Income: Employment $4,200/mo; Other $600/mo (total $4,800/mo)
+  Move-in: Oct 1 (flexible)  Occupants: 3  Smoker: No
+  Pets: 1 small dog — "…"
+  Background note: "…"
+  Credit note: "…"
+  Co-applicants: 0
+  ```
+  Empty fields are omitted, never "undefined" or "null". Money is formatted with the repo's USD
+  helper pattern. Times are in America/Chicago.
+- **Joe co-applicant follow-up:** `Co-applicant added to the <address> application (<primary name>): <same field block for the co-applicant>`.
+- **Applicant follow-up:** config `zillow.applications_applicant_message`. The default is the
+  same text as the existing segment's default ("Hi! Thanks for submitting your application with
+  Ghem Properties — we've received it and will follow up with next steps shortly. Reply here
+  with any questions."). It's a separate key, so the old segment's config is untouched.
+- **Sending:** `withGuiLock("zillow-applications", () => sendBroadcastViaApi({ phones, message, name }))`.
+  - Broadcast names: `Ghem Application Forward` (Joe) and `Ghem Applicant Follow-up`.
+  - Joe's forwards include the owner check number `textemall.always_include_phone` (default
+    +17084158984) as a delivery check, unless `zillow.applications_cc_owner=false`.
+  - The applicant follow-up goes to applicants only (applicant phones for the cycle are batched
+    into one broadcast).
+  - Skip phones present in `SmsOptOut`.
+- **Exactly once:** claim the event row atomically (`pending → sending` with a conditional
+  update), then send.
+  - `ok` → `sent` + `broadcastId`, and only for the `sentPhones` TEA actually added.
+  - Definite failure (`classifyBroadcastFailure` = retryable) → back to `pending`, attempts+1,
+    retried on the next cycle.
+  - Ambiguous → `ambiguous`, then resolved at the next cycle by `probeRecentBroadcasts` on the
+    lane's broadcast name. Match on the recipient set plus a `created` time after the attempt.
+    If it can't be proven, mark it `failed` for manual "Send again" in the tab rather than
+    guessing.
+- A malformed or empty `forward_to` means the Joe events are `skipped` with a reason, visible in
+  the tab.
+
+**Gate M3:** unit tests with `sendBroadcastViaApi` mocked:
+- Formatter snapshots (full, minimal, over-1,600 truncation).
+- A double-claim race gives one send.
+- A failure stays retryable; ambiguous gets resolved or failed.
+- `sentPhones` subset handling.
+- Opt-out skip.
+- CC toggle.
+- **No** writes to `TextEmAllBatch` or `TextEmAllFire`.
+
+## M4 — Wire into the Zillow poll cycle (the only touch on shared code)
+- In `runZillowCycle` (zillow-auto/zillow-cycle), add one call **after** the existing segments.
+  - It's wrapped in its own try/catch and must never change the leads/applicant segments'
+    outcome, status or counters.
+  - It runs inside the existing whole-cycle mutex; the GUI lock isn't re-entrant.
+- **Fast trigger:** the leads payload this cycle has an `APPLICATION RECEIVED` lead whose
+  `nextStep.link.url` application id isn't in `ZillowApplication`. Fetch it now (latency is about
+  one poll, ~3 min). The leads parser is **not** changed. Read the id from the raw lead objects
+  the cycle already holds, or re-read the raw JSON. If that needs a signature change, make it
+  additive and optional.
+- **Sweep:** a full all-listings pass every `zillow.applications_sweep_min` (default 30) catches
+  anything outside the 200-newest-leads window.
+- Config (all live within 60 s, defaults OFF, each registered in the shared integrations
+  registry):
+  - `zillow.applications_enabled` (scrape + store)
+  - `zillow.applications_joe_armed` (texts to Joe)
+  - `zillow.applications_applicant_armed` (texts to applicants)
+  - `zillow.applications_sweep_min`
+  - `zillow.applications_applicant_message`
+  - `zillow.applications_cc_owner`
+  - `zillow.applications_baseline_at`
+- Inherits the 8:00–22:00 poll window (anything after 22:00 goes out at the first morning poll).
+
+**Gate M4:**
+- Cycle tests with a mocked extractor + sender: an applications-lane throw leaves the leads
+  result byte-identical; disabled means zero extra Safari calls; enabled but unarmed stores
+  without sending; the fast trigger fires only on a new id; sweep cadence is honored.
+- Full suite green (`npx vitest run`) and `npx turbo build --force` clean.
+
+## M5 — Dashboard tab "Zillow Applications"
+- Sidebar entry right after "Zillow Leads" (`DashboardShell.tsx`), at
+  `/admin/zillow-applications`.
+- **Applications table:**
+  - Newest first, with badges `NEW` / `SENT TO JOE <time>` / `BASELINE` / `FAILED` /
+    `AMBIGUOUS`, an applicant-text status, and property and status filters.
+  - Rows expand to show every stored field and co-applicants.
+  - Actions: **Send to Joe** / **Send again** (with confirmation) and **Open in Zillow**.
+- **Scrape history:** every scrape snapshot with trigger / found / new / sent / failed / error.
+  Clicking one lists exactly which applications were new in it.
+- **Controls:** Enabled, Joe armed, and Applicant armed toggles; sweep interval; the applicant
+  message editor; **Scrape now**.
+- **Health banner:** Zillow tab missing or signed out, Text-Em-All tab missing or signed out
+  (reuse `teaTabState()` read-only), and the last failure streak.
+- API routes follow the existing admin pattern: session-gated, audit row, server call via
+  `proxyToServer` + internal secret on :3005. Server endpoints are
+  `/internal/zillow-applications/*` (status, list, scrape-now, send). No changes to other
+  routes.
+
+**Gate M5:** route tests (auth, audit row, proxy); `turbo build` clean; click-through on the
+built dashboard.
+
+## M6 — Failure alerting (the 09-14 lesson)
+- Consecutive failed scrapes, and send failures (TEA tab missing / needs-login / failed), each
+  keep a streak.
+- After 3 in a row (or any needs-login), alert the **owner** once per streak with one recovery
+  note.
+- Channel: a Text-Em-All broadcast to the owner check number named `Ghem Applications Alert`.
+  If TEA itself is the thing that's down, fall back to `notifyOnMac` (a desktop banner) and the
+  dashboard banner.
+- No changes to the existing lanes' alerting.
+
+**Gate M6:** tests for streak → one alert → recovery; 50 failures give 1 alert.
+
+## M7 — (dropped: D5, no ID verification)
+
+## M8 — Live go-live (owner-visible steps)
+1. Deploy with the safe launchd restart sequence (avoid 09:30–09:40 and the first 5 min of
+   10/16/22). Turn on `applications_enabled` only. The first scrape seeds ~94 baseline rows with
+   **0 texts**.
+2. Click **Send to Joe** on one baseline row with `forward_to` temporarily set to the owner's
+   number, to check the message on a phone. Restore Joe's number.
+3. Arm Joe + applicant.
+4. 24 h soak: each new application appears once in the tab and produces exactly one Joe text
+   and one applicant text within about 3 min (inside 8–22). A `start.sh` relaunch causes no
+   duplicates, and **the leads broadcast counts and timings are unchanged**.
+5. Update memory + this doc with the observed latency and `isViewed` behavior.
+
+---
+**Build method:** a git worktree on branch `zillow-applications` (`~/tenant-ai-apps-wt`). Its
+first commit is a snapshot of the live tree's uncommitted 09-03/09-08 work, so the branch is
+"live + feature". The live tree stays untouched until M8, so a crash-relaunch (which rebuilds
+the live tree) can never deploy half-built code. Milestones are built one at a time, each
+verified before the next.
