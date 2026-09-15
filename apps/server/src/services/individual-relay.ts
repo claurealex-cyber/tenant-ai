@@ -155,15 +155,33 @@ export async function runIndividualRelay(
 
 /**
  * Text-path helper (M4/F4): if the individual Text-Em-All path is eligible for
- * this number, enqueue the link delivery and return a reply that OMITS the URL
- * (the link comes via Text-Em-All / its relay fallback). Returns null when not
- * eligible, so the caller builds its normal link reply unchanged.
+ * this number, enqueue the link delivery and return an EMPTY reply. Returns null
+ * when not eligible, so the caller builds its normal link reply unchanged.
+ *
+ * Why empty and not an acknowledgement: this used to answer "…We're texting you
+ * the application link now." That line was delivered by the Messages.app relay —
+ * i.e. it arrived at the prospect FROM THE OWNER'S PERSONAL NUMBER — while the
+ * link itself went out over Text-Em-All moments later. So every first contact
+ * produced one text from the owner's phone plus the real link from Text-Em-All
+ * (observed live 2026-09-08: relay `ai` at 20:48:34, TextEmAllFire at 20:48:36).
+ * Owner decision: drop the acknowledgement. The prospect now gets exactly one
+ * message — the Text-Em-All link — and nothing from the owner's number.
+ *
+ * `shouldRespond: false` is what suppresses the send: the delivery seam in
+ * processTelnyxInbound returns early on `!shouldRespond || !replies.length`, so
+ * no relay message is built at all. Returning `{ replies: [] }` with
+ * shouldRespond TRUE would be equivalent today but relies on the seam's second
+ * condition — this states the intent directly.
+ *
+ * The relay remains the fallback for the LINK itself: if the Text-Em-All send
+ * fails, the individual-relay job's doRelay() still delivers it, so a prospect
+ * can never end up with no link at all.
  */
 export async function maybeIndividualLinkReply(
   property: { id: string; name: string },
   callerPhone: string,
-  greeting: string | null,
-): Promise<{ replies: string[]; shouldRespond: true; replyKind: "ai" } | null> {
+  _greeting: string | null,
+): Promise<{ replies: string[]; shouldRespond: false } | null> {
   const E164local = /^\+1\d{10}$/;
   if (!E164local.test(callerPhone)) return null;
   if (!(await individualTextEmAllEligible(callerPhone))) return null;
@@ -174,11 +192,7 @@ export async function maybeIndividualLinkReply(
     { propertyId: property.id, callerPhone, source: "text" },
     { jobId: `ind:${callerPhone}:${minute}` },
   );
-  const g = greeting?.trim();
-  const msg = g
-    ? `${g} We're texting you the application link now.`
-    : `Thanks for reaching out to ${property.name}! We're texting you the application link shortly.`;
-  return { replies: [msg], shouldRespond: true, replyKind: "ai" };
+  return { replies: [], shouldRespond: false };
 }
 
 /**

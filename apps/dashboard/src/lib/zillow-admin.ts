@@ -29,7 +29,7 @@ export async function proxyToServer(
       headers: { "Content-Type": "application/json" },
     });
   }
-  const port = parseInt(process.env.SERVER_PORT || "3001", 10);
+  const port = parseInt(process.env.SERVER_PORT || "3005", 10);
   return fetch(`http://127.0.0.1:${port}${path}`, {
     method: init.method ?? "GET",
     headers: {

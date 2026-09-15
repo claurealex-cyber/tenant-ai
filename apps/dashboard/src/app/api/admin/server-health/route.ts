@@ -14,7 +14,7 @@ export async function GET(_request: NextRequest) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
-    const port = parseInt(process.env.SERVER_PORT || "3001", 10);
+    const port = parseInt(process.env.SERVER_PORT || "3005", 10);
     const target = `http://127.0.0.1:${port}/health`;
 
     try {

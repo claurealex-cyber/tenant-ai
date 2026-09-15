@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: tenant_ai
       POSTGRES_PASSWORD: ${DB_PASSWORD:-tenant_ai}
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     restart: unless-stopped
@@ -20,7 +20,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     volumes:
       - redisdata:/data
     restart: unless-stopped
@@ -96,8 +96,8 @@ services:
     volumes:
       - miniodata:/data
     ports:
-      - "9002:9000"
-      - "9003:9001"
+      - "127.0.0.1:9002:9000"
+      - "127.0.0.1:9003:9001"
     restart: unless-stopped
     profiles: ["dev"]
 

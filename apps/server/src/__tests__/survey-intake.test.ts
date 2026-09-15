@@ -107,4 +107,45 @@ describe("survey-intake", () => {
     const after = await handleIncomingSms(optOutPhone, twilioPhone, "Hello");
     expect(after.shouldRespond).toBe(false); // silenced — no link sent
   });
+
+  // ── Regression: the 2026-09-03 → 09-08 "no application link" outage ──
+  // The partial unique index is `WHERE "usedAt" IS NULL` with no expiry term,
+  // so an unused-but-EXPIRED invite still owns the slot. When the reuse lookup
+  // additionally required `expiresAt > now` it skipped that row, the create
+  // collided (P2002), and the error escaped all the way out of the SMS handler
+  // — every returning texter/caller silently got nothing.
+  it("renews an expired unused invite instead of colliding on the unique index", async () => {
+    const phone = "+13125559401";
+
+    const first = await createOrReuseSurveyInvite(propertyId, phone);
+    // Force it into the exact broken state: unused, but lapsed.
+    const past = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    await prisma.surveyInvite.update({ where: { id: first.id }, data: { expiresAt: past } });
+
+    const second = await createOrReuseSurveyInvite(propertyId, phone);
+
+    expect(second.id).toBe(first.id); // renewed in place, not duplicated
+    expect(second.token).toBe(first.token); // an already-sent link keeps working
+    expect(second.expiresAt.getTime()).toBeGreaterThan(Date.now());
+
+    const rows = await prisma.surveyInvite.findMany({ where: { propertyId, phone } });
+    expect(rows).toHaveLength(1);
+  });
+
+  it("still sends the application link to a texter whose invite has expired", async () => {
+    const phone = "+13125559402";
+
+    const firstReply = await handleIncomingSms(phone, twilioPhone, "Is this available?");
+    expect(firstReply.replies[0]).toContain("/survey/");
+
+    await prisma.surveyInvite.updateMany({
+      where: { propertyId, phone },
+      data: { expiresAt: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+    });
+
+    // Before the fix this threw PrismaClientKnownRequestError P2002.
+    const laterReply = await handleIncomingSms(phone, twilioPhone, "Is this still available?");
+    expect(laterReply.shouldRespond).toBe(true);
+    expect(laterReply.replies[0]).toContain("/survey/");
+  });
 });
