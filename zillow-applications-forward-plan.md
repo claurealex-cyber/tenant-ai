@@ -120,6 +120,48 @@ export it without changing its behavior.
 - A read-only live dry run from a throwaway script: 2 active listings, ~94 applications, and
   summaries fetched only for a known-set of size N-1, so exactly **1** summary is read.
 
+### M1 result (2026-09-15, DONE)
+- **Built:** `apps/server/src/services/zillow-applications-extract.ts` (new file; nothing existing
+  modified; imports only `classifyPageState` + the `ExtractErrorKind` type from zillow-extract).
+  It exports `runApplicationsExtraction(opts, deps)`, `APPLICATIONS_READ_ENDPOINTS` (frozen, 4 GET
+  paths), `applicationsJobJs`, `parseApplicantSummary`, `applicationIdFromLead`, `applicantKey`,
+  `normalizeUsPhone`, `normalizePayload`, and `ZillowApplicationsError`. That error class adds the
+  kinds `http-nonjson` + `api` on top of the leads kinds. The in-page global is `window.__zapps`,
+  with its own `running` lock. It never opens or navigates a tab (no tab → `no-tab`) and takes no
+  GUI lock. Options: `known`, `onlyApplicationIds` (bare ids or `{applicationId, listingAlias}`),
+  `summaries:false` (status only), `persistRaw` (default **off**, since the payload holds PII),
+  and timeouts/concurrency (3). The result JSON is made ASCII-escaped in the page, so a chunk
+  boundary can't split non-ASCII text.
+- **Tests:** `zillow-applications-extract.test.ts`, 31 tests. They run the real generated JS in a
+  `node:vm` fake tab with a mocked fetch. Full suite **159 files / 2134 tests green** (baseline
+  158/2103). `turbo build --filter=@tenant-ai/server` is clean.
+- **Live dry run (read-only, 3 runs, ~15 s each):** 7 listings / 2 active, 94 applications
+  (21 + 73), `partial:false`, 0 listing/status errors. There are 94 (application, applicant)
+  pairs; the known set was 93, and **summariesFetched = 1**. The parsed summary had `applicantUserId,
+  status, submittedAt, firstName, lastName, phoneRaw, email, incomes(2), pets, isSmoker,
+  occupants, moveInDate, isMoveInDateFlexible`. `middleName`, the comments and **`phone` came
+  back null**: the raw phone is present but isn't 10/11 digits, so check its format before M3.
+- **⚠ isViewed finding (corrects M0):** the flag is flipped by **`getApplicationStatus`**, not
+  (only) by the summary. P1 was a status-only run with **zero** summary reads, and it turned
+  **all 89** unviewed applications to viewed. The target read `isViewed:true` in P2's list call,
+  which happens *before* its summary was fetched. `getActiveApplications` doesn't flip it (M0 +
+  P1's first read both saw 89 unviewed). **Zillow's "new" dots are now cleared for the whole
+  backlog.** M8 step 1's baseline scrape would have done the same. Going forward every sweep
+  re-reads status (a no-op on already-viewed apps), and a new application is marked viewed the
+  first time a scrape sees it. If keeping Zillow's dots ever matters, M4 should call status only
+  for list rows that are new or changed.
+- **Live shapes for M2:** `applicationId` is a 30–32 digit numeric **string** (above 2^53, so
+  never `Number()` it). `applicantUserId` is an 8–9 digit numeric string. `listingAlias` is 11–13
+  alphanumeric characters. List applicants have **no user id**, only `firstName, middleName,
+  lastName, applicantStatus ('completed'|'invited'), submittedDateTime (epoch ms)`. Ids come from
+  `status.submittedApplicantIds`; the extractor links them by summary (id/name), or 1:1 when exactly
+  one completed applicant is unlinked. Every live app has exactly 1 submitted id. One is
+  `PARTIALLY_SUBMITTED` (1 completed + 1 invited). `overallStatus` is in {`SUBMITTED`,
+  `PARTIALLY_SUBMITTED`}. `statusTimestamps.submitted` and `submittedTime` are epoch ms. Summary
+  `status` is `completed`. `invitedCoapplicants[]` = `{firstName, lastName, inviteId}`, and
+  `pendingCoapplicants` was always empty. The address object is `{street, unit, city, state,
+  zip}`.
+
 ## M2 — Storage + diff
 Additive Prisma migration only (`apps/server/prisma/migrations/<ts>_zillow_applications`):
 - `ZillowApplication`: `id`, `zillowApplicationId @unique`, `listingAlias`, `propertyText`,
