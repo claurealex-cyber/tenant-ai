@@ -162,6 +162,31 @@ export it without changing its behavior.
   `pendingCoapplicants` was always empty. The address object is `{street, unit, city, state,
   zip}`.
 
+### M1 follow-up findings (orchestrator, 2026-09-15) — change M2–M4
+- **Contact info is MASKED** in `getApplicantSummary` without ID verification (D5). Checked on 4
+  applications: `phone` = `"***-***-****"` and `email` = `"***@***"` on every one. Names,
+  incomes, pets, occupants, move-in and smoker are plain. So the applicant's real **phone/email
+  must come from the leads scrape**:
+  - Each raw lead with an application carries `nextStep.link.url` →
+    `applications/<applicationId>?propertyId=<listingAlias>` (`applicationIdFromLead`).
+  - Its `renterInfo.renterPhoneNumber` is the real phone; the lead relay email is also there.
+  - Live coverage: 54 of the 200 newest leads link an application, and 53 of those carry a phone.
+- **Contact resolution order** (M2 stores it, M3 uses it):
+  1. The **lead link**: a raw lead whose application id matches. Record
+     `contactSource='lead_link'`, phone, email, `ZillowLead.id` when found by phone.
+  2. Fallback: `ZillowLead` with the same `nameKey` (lowercased "first last") **and** the same
+     property (listing alias → address text match on `propertyText`). Record
+     `contactSource='name_match'` only when exactly one lead matches.
+  3. Else `contactSource=null`.
+  - **Joe's forward still goes** with "Phone: not available yet (see Zillow)".
+  - The **applicant follow-up waits** (`pending_contact`) and is re-tried on every later cycle,
+    until a phone resolves or 7 days pass (→ `skipped_no_phone`).
+  - The masked `***` values are never stored as contact info and never shown to Joe.
+- **isViewed:** status calls flip it. M4 should call `getApplicationStatus` only for list rows that
+  are **new** (unknown id) or **changed** (applicant count / applicantStatus / overallStatus
+  differs from what's stored), or `statusError` retries. A steady-state sweep is then just 2 list
+  calls.
+
 ## M2 — Storage + diff
 Additive Prisma migration only (`apps/server/prisma/migrations/<ts>_zillow_applications`):
 - `ZillowApplication`: `id`, `zillowApplicationId @unique`, `listingAlias`, `propertyText`,
