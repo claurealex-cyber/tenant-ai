@@ -221,6 +221,111 @@ server, so clean up children before parents):
 - The first run is all baseline with 0 events.
 - Concurrent double-ingest of the same id gives one row and one event per kind.
 
+### M2 result (2026-09-15, DONE)
+- **Migration** `20260915120000_zillow_applications` (additive: 3 new tables, nothing existing
+  altered). Applied to `tenant_ai_wt` only.
+  - `ZillowApplication`: the plan fields plus `submittedApplicantIds String[]`, `isViewed`,
+    `statusFetchedAt` (null until a status call succeeded), `statusError`, `listSignature` (the
+    list-row fingerprint at the last status fetch), `contactPhone/Email/Source/LeadId` (primary
+    applicant), `joeForwardError`, and `firstScrapeId` (M5 uses it for "new in this scrape").
+    `joeForwardStatus` ∈ `baseline | waiting | pending | sending | sent | failed | ambiguous | skipped`.
+    `waiting` means the row is stored but its applicants aren't known yet. There is no `joeAttempts`;
+    the event's `attempts` is canonical.
+  - `ZillowApplicationEvent`: the plan fields plus `scrapeId`, `nextAttemptAt` and `updatedAt`.
+    `applicantUserId` is `""` for `joe_forward`, and the unique key is `(kind, applicationId,
+    applicantUserId)`.
+  - `ZillowApplicationScrape`: the plan fields plus `baseline`, `baselineStamped`, `statusChanges`
+    and `eventsCreated`. `sent` and `failed` are left for M3.
+  - The applicants JSON (`StoredApplicant`) holds per applicant: id, names, `applicantStatus`,
+    `submittedAt`, `answers` (the summary with masked phone/email **removed**), `summaryFetchedAt`,
+    `summaryError`, and per-applicant `contactPhone/Email/Source/LeadId`.
+- **`apps/server/src/services/zillow-applications-ingest.ts`** (new):
+  - `ingestApplicationsScrape(result, {trigger, rawLeads?, now?, startedAt?, baselineStore?})`
+    returns `{scrapeId, newApps, newCoApplicants, statusChanges, eventsCreated, found, baseline,
+    baselineStamped, contacts}`.
+  - `recordApplicationsScrapeFailure(err, {trigger})` records a scrape whose extractor threw.
+  - `applicationsNeedingStatus(listRows)` returns `{applicationId, listingAlias, reason:
+    new|retry|changed|summary}[]`.
+  - `knownApplicantPairs()` gives the extractor its `known` set (pairs with stored answers).
+  - `resolveApplicationContacts({rawLeads, now})` plus pure helpers.
+  - Vocabulary is exported as `EVENT_KIND`, `EVENT_STATUS`, `JOE_STATUS` and `CONTACT_EXPIRY_MS`.
+  - Row inserts are `createManyAndReturn({skipDuplicates})` inside a transaction with the events,
+    so a race loser gets no row and falls back to the diff path. There are no P2002 throws.
+- **Diff and events:**
+  - A new app with known applicants gets `joe_forward` (`pending`) plus one `applicant_followup`
+    per submitted id.
+  - A new submitted id on an established row gets `joe_coapplicant` (`pending`) plus
+    `applicant_followup`. **Decision:** this also applies to *baseline* rows, because a
+    co-applicant who submits after go-live is a new submission (D3).
+  - A status or list-status change is counted and stored. It never creates an event.
+  - A `statusError` or `statusSkipped` row is stored as `waiting` with no events.
+    - When its status later succeeds, it gets the new-app events (not co-applicant events).
+    - A list-only (`statusSkipped`) re-ingest only bumps `lastSeenAt`. List fields stay frozen
+      until a status call, so a change stays detectable.
+  - Applicant follow-ups are created as `pending_contact`. The same ingest's contact pass flips
+    them to `pending` with `phones=[E.164]` once a phone resolves.
+- **Baseline:**
+  - While `zillow.applications_baseline_at` is unset, rows are stored `baseline=true` and get no
+    events.
+  - The stamp is written only after a *complete* scrape: trigger ≠ `fast`, `!partial`, no
+    `listingErrors`, no `missingApplicationIds`, and at least one listing.
+  - A failed or throwing ingest never stamps.
+  - The stamp is written with the SystemConfig + `encrypt` upsert pattern, and then
+    `clearConfigCache()` runs.
+- **Contact resolution:**
+  - The lead link is tried first. It requires a phone and assigns by name when one applicant
+    matches; a lone linked lead goes to the primary. It links `ZillowLead` by phone. A lead link
+    replaces an earlier name match, and once linked it doesn't change.
+  - Then a unique same-name (`first last` / `first middle last`, normalized) `ZillowLead` at the
+    same street is used. Street number and name must match; the unit is ignored.
+  - Otherwise there's no contact. After 7 days, a `pending_contact` event becomes `skipped` with
+    error `no_phone`. Joe events are never held back for contact.
+- **Registry:** `packages/shared/src/integrations.ts` had **no** `zillow` integration, so a new
+  `zillow` entry ("Zillow Applications") was added. It has **only** the 7 new keys, all optional,
+  defaults documented. The older `zillow.*` keys stay unregistered. The shared registry test's
+  "≥1 required field" exemption now includes `zillow`. A new card appears on /admin/integrations.
+- **Extractor (additive):** a new `statusFor?: string[]` option. Status (and therefore summaries)
+  is fetched only for those ids, `[]` means a list-only run, and other rows come back with
+  `statusSkipped: true`. Omitting it gives M1 behavior unchanged. 3 new tests.
+- **Tests:** `zillow-applications-ingest.test.ts`, 26 tests on the real `tenant_ai_wt` DB, with
+  every plan gate case plus: failed and throwing first runs, the real encrypted config store on an
+  isolated key, a 4-way race over 3 ids, list-only rows, stale `lastSeenAt`, all the contact
+  cases (lead-link email and lead id, lone-lead→primary, co-applicant's own lead, masked never
+  stored), and a static D4/D6 check. Full suite **160 files / 2163 tests green** (was 159/2134).
+  `turbo build --force` for server + shared + dashboard is clean.
+- **Live baseline seed (read-only, into `tenant_ai_wt`):**
+  - The list-only pass found 7 listings (2 active), 94 applications, **0 unviewed**, not partial.
+  - The status pass (for the already-viewed ids only, no summaries) got 94/94 OK.
+  - Ingest with the 15:00 raw leads file: **94 rows, all `baseline`, 0 events, stamp SET**
+    (1 scrape row).
+  - Contact: **53 `lead_link` + 14 `name_match` = 67 with a phone, 27 none**. The lead relay email
+    is on only 11 rows. One phone appears on 2 applications (the same renter applied to both
+    listings). Status: 93 `SUBMITTED`, 1 `PARTIALLY_SUBMITTED`. No `***` stored anywhere. These
+    rows are **left in `tenant_ai_wt`** for M4/M5.
+- **Notes for M3:**
+  - Send only events with `status='pending'`.
+  - Claim with `updateMany({where:{id, status:'pending'}, data:{status:'sending', attempts:{increment:1}}})`
+    and continue only when `count===1`.
+  - Joe events carry `phones=[]`. Resolve `forward_to` (+ the CC number) at send time and write
+    the actual recipients back to `phones`.
+  - Applicant events carry `phones=[E.164]`. Dedupe phones across the cycle's batch, because one
+    number maps to 2 applications live.
+  - Mirror the Joe outcome onto `ZillowApplication.joeForwardStatus/joeForwardedAt/joeBroadcastId/joeForwardError`.
+  - "Send again" / "Send to Joe" on a baseline row must **upsert/reset** the single
+    `(joe_forward, appId, "")` row, because of the unique key.
+  - Masked answers are already null. The primary's phone is `ZillowApplication.contactPhone`,
+    or null → "Phone: not available yet (see Zillow)".
+- **Notes for M4:**
+  - Sweep in two phases:
+    1. `runApplicationsExtraction({statusFor: []})`, then `applicationsNeedingStatus(rows)`.
+    2. `runApplicationsExtraction({statusFor: ids, known: await knownApplicantPairs()})`, then
+       `ingestApplicationsScrape(res, {trigger, rawLeads})`.
+  - Ingesting the list-only result as well is harmless.
+  - The fast trigger uses `onlyApplicationIds` and never stamps.
+  - The baseline was seeded with `summaries:false`, so all 94 rows currently report
+    `reason:'summary'`. The first sweep would do 94 status + 94 summary calls once, to fill
+    answers for "Send to Joe". Skip `summary` for `baseline` rows if that isn't wanted.
+
 ## M3 — Messages + sending via Text-Em-All
 `apps/server/src/services/zillow-application-forward.ts`:
 - **Joe message** (≤ 1,600 chars; trim free-text comments first if over):

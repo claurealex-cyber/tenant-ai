@@ -496,6 +496,81 @@ export const INTEGRATION_REGISTRY: IntegrationDef[] = [
     ],
     testEndpoint: "/api/admin/integrations/plaid/test",
   },
+  {
+    // zillow-applications-forward-plan.md (M2/M4). Only the NEW applications
+    // lane's keys are registered here — the older zillow.* keys (auto_*,
+    // fast_poll_sec, send_channel, …) stay unregistered and are untouched.
+    id: "zillow",
+    name: "Zillow Applications",
+    description:
+      "Zillow rental applications → Mr. Joe forward + applicant follow-up via Text-Em-All (all OFF by default)",
+    icon: "phone",
+    category: "communication",
+    fields: [
+      {
+        key: "applications_enabled",
+        label: "Applications Scrape Enabled",
+        envVar: "ZILLOW_APPLICATIONS_ENABLED",
+        sensitive: false,
+        required: false,
+        placeholder: "false",
+        helpText: "true/false. Scrape + store Zillow applications each poll cycle. Stores only — texting needs the armed keys below.",
+      },
+      {
+        key: "applications_joe_armed",
+        label: "Joe Forward Armed",
+        envVar: "ZILLOW_APPLICATIONS_JOE_ARMED",
+        sensitive: false,
+        required: false,
+        placeholder: "false",
+        helpText: "true/false. Text each NEW application's answers to sms_relay.forward_to (Mr. Joe).",
+      },
+      {
+        key: "applications_applicant_armed",
+        label: "Applicant Follow-up Armed",
+        envVar: "ZILLOW_APPLICATIONS_APPLICANT_ARMED",
+        sensitive: false,
+        required: false,
+        placeholder: "false",
+        helpText: "true/false. Text each NEW applicant (incl. co-applicants) the follow-up message.",
+      },
+      {
+        key: "applications_sweep_min",
+        label: "Full Sweep Interval (min)",
+        envVar: "ZILLOW_APPLICATIONS_SWEEP_MIN",
+        sensitive: false,
+        required: false,
+        placeholder: "30",
+        helpText: "Minutes between full all-listings application sweeps (new-lead fast triggers run in between).",
+      },
+      {
+        key: "applications_applicant_message",
+        label: "Applicant Follow-up Message",
+        envVar: "ZILLOW_APPLICATIONS_APPLICANT_MESSAGE",
+        sensitive: false,
+        required: false,
+        helpText: "Text sent to each new applicant. Blank = the built-in default.",
+      },
+      {
+        key: "applications_cc_owner",
+        label: "CC Owner Check Number",
+        envVar: "ZILLOW_APPLICATIONS_CC_OWNER",
+        sensitive: false,
+        required: false,
+        placeholder: "true",
+        helpText: "true/false. Include textemall.always_include_phone on Joe forwards as a delivery check.",
+      },
+      {
+        key: "applications_baseline_at",
+        label: "Applications Baseline Stamp",
+        envVar: "ZILLOW_APPLICATIONS_BASELINE_AT",
+        sensitive: false,
+        required: false,
+        helpText:
+          "Set automatically by the first complete scrape (ISO time). While blank, every scraped application is stored as baseline and NOBODY is texted.",
+      },
+    ],
+  },
 ];
 
 export function configDbKey(

@@ -115,6 +115,8 @@ export interface ApplicationRecord {
   invitedCoapplicants: unknown[];
   /** Set when getApplicationStatus failed for this application (no summaries were attempted). */
   statusError?: string;
+  /** Set when the caller's `statusFor` filter excluded this application: list data only, no status/summaries. */
+  statusSkipped?: true;
   /** false when the app came from an only-mode alias hint but was not in the listing's list response. */
   inList: boolean;
 }
@@ -154,6 +156,13 @@ export interface ApplicationsExtractOptions {
   onlyApplicationIds?: Array<string | { applicationId: string; listingAlias?: string | null }>;
   /** false → list + status only, never a summary. Default true. (Status calls still flip isViewed.) */
   summaries?: boolean;
+  /**
+   * Call getApplicationStatus ONLY for these application ids (status calls flip
+   * Zillow's isViewed). `[]` = list-only run. Other list rows come back with
+   * `statusSkipped: true` and no summaries. Omit → status for every application.
+   * Pair with `applicationsNeedingStatus()` (zillow-applications-ingest.ts).
+   */
+  statusFor?: string[];
   /** Directory for the raw JSON audit copy (only used when persistRaw). */
   outDir?: string;
   /** Write the raw JSON audit copy. Default false (it holds applicant PII). */
@@ -363,6 +372,8 @@ interface JobConfig {
   known: string[];
   only: Array<{ applicationId: string; listingAlias: string | null }> | null;
   summaries: boolean;
+  /** null → status for every application; else only for these ids. */
+  statusFor?: string[] | null;
   perCallMs: number;
   concurrency: number;
 }
@@ -443,7 +454,9 @@ const pool = async (items, fn) => {
     if (o.listingAlias) out.apps.push({ listingAlias: String(o.listingAlias), applicationId: o.applicationId, list: null, summaries: {}, summaryErrors: {} });
     else out.missing.push(o.applicationId);
   }
+  const statusFor = Array.isArray(C.statusFor) ? new Set(C.statusFor.map(String)) : null;
   await pool(out.apps, async (a) => {
+    if (statusFor && !statusFor.has(a.applicationId)) { a.statusSkipped = true; return; }
     const r = await get(EP.applicationStatus, { listingAlias: a.listingAlias, applicationId: a.applicationId });
     if (r.err) a.statusError = r.err; else a.status = r.ok;
   });
@@ -564,6 +577,7 @@ async function extract(opts: ApplicationsExtractOptions, deps: ApplicationsExtra
     known: knownKeys(opts.known),
     only,
     summaries: opts.summaries !== false,
+    statusFor: opts.statusFor ? opts.statusFor.map(String) : null,
     perCallMs: opts.perCallTimeoutMs ?? 20_000,
     concurrency: Math.max(1, Math.min(8, opts.concurrency ?? 3)),
   });
@@ -723,6 +737,7 @@ export function normalizePayload(payload: Obj): Omit<ApplicationsExtractResult, 
       pendingCoapplicants: status && Array.isArray(status.pendingCoapplicants) ? status.pendingCoapplicants : [],
       invitedCoapplicants: status && Array.isArray(status.invitedCoapplicants) ? status.invitedCoapplicants : [],
       ...(typeof raw.statusError === "string" ? { statusError: raw.statusError } : {}),
+      ...(raw.statusSkipped === true && !status && typeof raw.statusError !== "string" ? { statusSkipped: true as const } : {}),
       inList: list != null,
     });
   }

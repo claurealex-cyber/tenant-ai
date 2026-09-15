@@ -21,7 +21,8 @@ describe("Integration Registry", () => {
   });
 
   it("all integrations have at least one required field (except fallback integrations)", () => {
-    const FALLBACK_INTEGRATIONS = new Set(["ai_validation"]);
+    // zillow: the applications lane's keys are all optional toggles (default OFF).
+    const FALLBACK_INTEGRATIONS = new Set(["ai_validation", "zillow"]);
     for (const integration of INTEGRATION_REGISTRY) {
       if (FALLBACK_INTEGRATIONS.has(integration.id)) continue;
       const hasRequired = integration.fields.some((f) => f.required);

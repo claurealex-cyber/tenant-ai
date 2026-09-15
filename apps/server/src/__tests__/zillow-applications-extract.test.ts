@@ -309,6 +309,41 @@ describe("runApplicationsExtraction", () => {
     expect(res.applications.find((a) => a.applicationId === "A1")!.applicants.map((a) => a.applicantUserId)).toEqual([null, null]);
   });
 
+  it("statusFor: [] is a list-only run — zero status calls (no isViewed flips), rows marked statusSkipped", async () => {
+    const tab = fakeTab(defaultRoutes());
+    const res = await runApplicationsExtraction({ statusFor: [] }, deps(tab));
+    expect(tab.fetched.filter((u) => u.includes(EP.applicationStatus))).toHaveLength(0);
+    expect(summaryCalls(tab)).toEqual([]);
+    expect(res.applications).toHaveLength(3);
+    for (const a of res.applications) {
+      expect(a.statusSkipped).toBe(true);
+      expect(a.statusError).toBeUndefined();
+      expect(a.overallStatus).toBeNull();
+      expect(a.submittedApplicantIds).toEqual([]);
+    }
+    // List-level data is still there for the change check.
+    expect(res.applications.find((a) => a.applicationId === "A1")!.applicants).toHaveLength(2);
+  });
+
+  it("statusFor: [ids] calls status (and summaries) only for those applications", async () => {
+    const tab = fakeTab(defaultRoutes());
+    const res = await runApplicationsExtraction({ statusFor: ["A2"] }, deps(tab));
+    const statusIds = tab.fetched.filter((u) => u.includes(EP.applicationStatus)).map((u) => new URL(u).searchParams.get("applicationId"));
+    expect(statusIds).toEqual(["A2"]);
+    expect(summaryCalls(tab)).toEqual(["A2:u-cara"]);
+    const a2 = res.applications.find((a) => a.applicationId === "A2")!;
+    expect(a2.statusSkipped).toBeUndefined();
+    expect(a2.submittedApplicantIds).toEqual(["u-cara"]);
+    expect(res.applications.find((a) => a.applicationId === "A1")!.statusSkipped).toBe(true);
+    expect(res.applications.find((a) => a.applicationId === "B1")!.statusSkipped).toBe(true);
+  });
+
+  it("no statusFor → no row is statusSkipped (M1 behavior unchanged)", async () => {
+    const tab = fakeTab(defaultRoutes());
+    const res = await runApplicationsExtraction({ summaries: false }, deps(tab));
+    for (const a of res.applications) expect("statusSkipped" in a).toBe(false);
+  });
+
   it("links the lone completed applicant of a partially-submitted app (live shape: completed + invited)", async () => {
     const tab = fakeTab(
       defaultRoutes({
