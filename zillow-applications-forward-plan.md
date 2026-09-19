@@ -376,6 +376,107 @@ server, so clean up children before parents):
 - CC toggle.
 - **No** writes to `TextEmAllBatch` or `TextEmAllFire`.
 
+### M3 result (2026-09-18, DONE)
+- **Built:** `apps/server/src/services/zillow-application-forward.ts` (new file; nothing existing
+  modified). It imports `sendBroadcastViaApi` / `probeRecentBroadcasts` /
+  `classifyBroadcastFailure` and `sanitizeForSms` — it **calls** them, it does not touch them.
+  - **Formatters (pure, exported):** `formatJoeMessage(app)`, `formatCoApplicantMessage(app, applicant)`,
+    `formatApplicantFollowup()` (async — reads `zillow.applications_applicant_message`, else the
+    shared default), plus `shortAddress`, `formatPhone`, `formatUsd`, `formatIncomeType`,
+    `formatChicago`, `formatMoveIn`, `formatPetCounts`, `applicantName`, `backoffMs`.
+    Every field is omitted when empty (no "undefined"/"null"/"$NaN"); a null `contactPhone`
+    renders `Phone: not available yet (see Zillow)`. Times are America/Chicago; money is whole
+    dollars unless there are cents. `Move-in` gains the year only when it differs from the
+    submission year. The 1,600-char cap is enforced by a ladder: comments trimmed with an
+    ellipsis first (600→0), then the pets description (300→0), then a hard truncate.
+  - **Sender:** `runApplicationSends({now, limit=25, eventIds?, joeArmed?, applicantArmed?}, deps)`.
+    It claims each `pending` event with `updateMany({id, status:'pending'} → 'sending', attempts+1)`
+    and proceeds only when `count===1`; `pending_contact`/`sent`/`skipped` are never picked up.
+    Joe lanes send one broadcast each (`Ghem Application Forward`) to `sms_relay.forward_to` plus
+    `textemall.always_include_phone` (default +17084158984) unless `zillow.applications_cc_owner`
+    is `"false"`; the actual recipients and the rendered text are written back to the event
+    **before** the send. Applicant follow-ups due in one run share **one** broadcast
+    (`Ghem Applicant Follow-up`) with deduped phones and per-event outcomes read from that send's
+    `sentPhones`; `SmsOptOut` numbers are skipped, as are events with no E.164 phone.
+  - **Outcomes:** `ok` → `sent` + broadcastId + sentAt, but only when every one of that event's
+    recipients is in `sentPhones` (a dropped phone → `failed` with `dropped n/m`).
+    `needs_login` and retryable failures → back to `pending` with exponential backoff
+    (60 s ×2ⁿ, capped 30 min). There is **no attempt ceiling**: past `STUCK_ATTEMPTS = 10` the row
+    stays `pending`, its error is prefixed `NEEDS ATTENTION (n attempts)` and `result.stuck` counts it.
+  - **Ambiguity:** an ambiguous failure parks the event as `ambiguous`. Every run starts with
+    `resolveAmbiguousEvents()`, which also re-parks rows stranded in `sending` for >15 min
+    (a killed process) and then probes the lane name. An event is proven sent only when
+    **exactly one** recent broadcast matches its recipient set, was created within
+    `PROBE_LOOKBACK_MS` (30 min) of the attempt, and is not already attributed to another event.
+    0 or >1 candidates → it stays `ambiguous` for manual resolution in the tab (M5) and is
+    **never** auto-resent. *(Deviation from the plan text, per the owner brief: unprovable stays
+    `ambiguous`, not `failed`.)*
+  - **Mirror:** only `joe_forward` mirrors onto `ZillowApplication.joeForwardStatus/joeForwardedAt/
+    joeBroadcastId/joeForwardError`; a later `joe_coapplicant` must not overwrite "sent to Joe"
+    for the original application (its outcome lives in the event ledger).
+  - **Manual:** `resendJoeForward(applicationId)` upserts the unique `(joe_forward, appId, "")`
+    row back to `pending` (never a duplicate), and `sendJoeForwardForBaseline(applicationId, opts, deps)`
+    creates it if missing and immediately sends just that one event.
+  - **D4/D6:** no `TextEmAllBatch` / `TextEmAllFire`, no caps, no quiet-hours logic, no changes to
+    any existing lane. A static test asserts the module never names those tables, `claimFire`,
+    `recordFire`, `fireIndividualTrigger`, `setGroupViaApi`, the cap keys, or `relaySendWithGuards`.
+- **Tests:** `apps/server/src/__tests__/zillow-application-forward.test.ts`, **34 tests** on the real
+  `tenant_ai_wt` DB with Text-Em-All injected through `deps` (no Safari, no GUI lock). Covers the
+  formatter cases (full / minimal / no-phone / no-amount income / truncation order / USD + Chicago
+  time / co-applicant note), the claim race (two concurrent runs → 3 events, 3 sends, attempts=1),
+  needs_login + retryable backoff + the not-due window, the stuck-past-10 case, ambiguous →
+  probe-resolved and the three unprovable cases, partial `sentPhones`, opt-out, batch dedupe,
+  the CC toggle, missing/malformed `forward_to`, resend/upsert, and the TEA-table count guard.
+  Full suite **161 files / 2197 tests green** (baseline 160/2163). `turbo build --force
+  --filter=@tenant-ai/server` clean.
+  - **Flake note:** `zillow-auto.test.ts` failed once under full-suite parallelism with
+    `claim_lost` / `ZillowAutoRun.slot` unique violation, and passed alone. Three files
+    (`zillow-auto`, `zillow-poll`, `zillow-realtime-coexistence`) share that one global slot row,
+    so this is the same pre-existing parallel-interference class as the billing-cycle flake, not
+    an M3 regression. Re-runs were green. Across 5 full-suite runs the only other failure was the
+    already-documented `billing-cycle.test.ts > creates invoices for active subscriptions` flake
+    (1 of 5 runs); the new M3 file never failed.
+- **Live gate (real texts, owner-approved, owner-only recipients):**
+  - Verified first: datasource `tenant_ai_wt`, `sms_relay.forward_to` = the owner's number,
+    `textemall.always_include_phone` unset → default owner number, so the recipient set deduped to
+    **exactly one number — the owner's**. `broadcast_text_number_id` = 119107 (Ghem).
+  - The 94 baseline rows had **no answers** (M2 seeded with `summaries:false`), so one summary was
+    fetched with the extractor's `onlyApplicationIds` + `summaries:true` and ingested
+    (`trigger:"manual"`): 1 application, `summariesFetched:1`, 0 new apps, **0 events**, no
+    contact changes. That application was already viewed, so no new Zillow side effect.
+  - **Send 1 — Joe forward** via `sendJoeForwardForBaseline`: broadcast **36243344**, 1 recipient
+    (owner), event `sent` with attempts 1, row mirrored to `sent`. The message was 241 chars and
+    rendered as: header line with the short address, `Name`, `Phone` (formatted `(xxx) xxx-xxxx`),
+    `Submitted` in Chicago time, `Income: Employment $X,XXX.XX/mo`, `Move-in: <Mon D> (flexible)
+    Occupants: N  Smoker: No`, `Pets: None`, `Co-applicants: 0`. The comment lines were absent
+    because Zillow returned none.
+  - **Send 2 — applicant follow-up** on a synthetic row whose `contactPhone` was the owner's number
+    (no real applicant was ever a recipient): broadcast **36243346**, 1 recipient (owner), event
+    `sent`, message = the default follow-up text.
+  - `probeRecentBroadcasts` confirmed both: `Ghem Application Forward` → 36243344 and
+    `Ghem Applicant Follow-up` → 36243346, each with exactly one recipient, the owner's number.
+  - **No** `TextEmAllBatch` / `TextEmAllFire` rows were written (0 in the hour of the gate).
+  - **Cleanup:** the synthetic application + its event, the `joe_forward` event on the real row
+    (its `joeForward*` fields restored to `baseline`) and the manual scrape row were deleted.
+    `tenant_ai_wt` is back to **94 baseline applications / 0 events / 1 scrape**. The one fetched
+    summary was deliberately left on its row (real data M4/M5 will want).
+- **Notes for M4 (what to call, and how often):**
+  - `import { runApplicationSends } from "./zillow-application-forward.js"` and call it **after**
+    the ingest, inside the existing cycle mutex, in its own try/catch:
+    `await runApplicationSends({ now, limit: 25, joeArmed, applicantArmed })` where
+    `joeArmed = zillow.applications_joe_armed === "true"` and
+    `applicantArmed = zillow.applications_applicant_armed === "true"`. It never throws for a send
+    failure and returns `{claimed, sent, failed, skipped, ambiguous, retried, resolved, stuck,
+    broadcasts, needsLogin}` — feed `sent`/`failed` into the scrape row and `needsLogin`/`stuck`
+    into M6 alerting.
+  - **Cadence:** run it **every cycle** (the ~3-minute poll). It is a no-op DB read when nothing is
+    due — the only Safari work happens when an event is pending or ambiguous. Backoff and the
+    8:00–22:00 poll window are what pace retries; do not add a separate timer.
+  - It takes `withGuiLock("zillow-applications")` itself, so the caller must **not** already hold
+    the GUI lock (the lock is not re-entrant).
+  - M5 buttons: `resendJoeForward(row.id)` for "Send again" (queue only) and
+    `sendJoeForwardForBaseline(row.id)` for "Send to Joe" (queue + send now).
+
 ## M4 — Wire into the Zillow poll cycle (the only touch on shared code)
 - In `runZillowCycle` (zillow-auto/zillow-cycle), add one call **after** the existing segments.
   - It's wrapped in its own try/catch and must never change the leads/applicant segments'
