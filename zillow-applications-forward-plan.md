@@ -985,13 +985,27 @@ built dashboard.
 
 ## M7 — (dropped: D5, no ID verification)
 
-## M8 — Live go-live (owner-visible steps)
-1. Deploy with the safe launchd restart sequence (avoid 09:30–09:40 and the first 5 min of
-   10/16/22). Turn on `applications_enabled` only. The first scrape seeds ~94 baseline rows with
-   **0 texts**.
-2. Click **Send to Joe** on one baseline row with `forward_to` temporarily set to the owner's
-   number, to check the message on a phone. Restore Joe's number.
-3. Arm Joe + applicant.
+## M8 — Live go-live — **HELD BY OWNER 2026-09-18: do not deploy until they say so**
+M1–M6 are built, tested (166 files / 2323 tests green) and live-gated on the branch. The LIVE tree
+and the `tenant_ai` DB are untouched: no migration applied, no restart, no code merged.
+**Owner decision: the 3 real applications that arrived 09-15→09-18 are NOT sent to Joe** — they stay
+`baseline` and visible in the tab with their row button, for the owner to send if they choose.
+
+### Deploy steps when the owner gives the word
+0. **Reconcile the live tree's uncommitted work first.** The branch's first commit (`67bff37`) is a
+   snapshot of the live tree's 09-03/09-08 WIP (identical content), so `git merge` into `main` will
+   refuse while those same files are dirty in `/Users/alejandroclaure/tenant-ai`. Verify the diff is
+   byte-identical, then check out the merge result over it (or commit the WIP on `main` first and
+   merge). Confirm `git status` is clean and `dist/` rebuilds before restarting anything.
+1. Merge to `main`, then restart with the safe launchd sequence (`kill -TERM $(cat ~/tenant-ai/.launcher.pid)`
+   → wait for :3000/:3002/:3005 → `launchctl kickstart gui/$(id -u)/com.tenantai.launcher`), avoiding
+   09:30–09:40 and the first 5 min of 10/16/22. `start.sh` runs `prisma migrate deploy`, which applies
+   `20260915120000_zillow_applications` (3 new tables, nothing altered).
+2. Turn on `applications_enabled` only. The first scrape seeds the existing applications as baseline
+   with **0 texts**; confirm on /admin/zillow-applications that the count matches Zillow and the
+   banner is green (`scrapeStreak 0`, `sendStreak 0`, `alertedAt null`).
+3. Arm Joe + applicant. (The M3/M4/M6 live gates already proved the message format, the send path and
+   the alerts on the owner's own phone — broadcasts 36243344/36243346/36243399/36243400/36243458/36243459.)
 4. 24 h soak: each new application appears once in the tab and produces exactly one Joe text
    and one applicant text within about 3 min (inside 8–22). A `start.sh` relaunch causes no
    duplicates, and **the leads broadcast counts and timings are unchanged**.
