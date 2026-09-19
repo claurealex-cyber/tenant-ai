@@ -13,6 +13,7 @@ import { runZillowImport, leadsToCsv } from "../services/zillow-import.js";
 import { sendSurveyToLead, sendSurveyBatch } from "../services/zillow-send.js";
 import { runDailyAutomation, getAutoStatus } from "../services/zillow-auto.js";
 import { getPollStatus } from "../services/zillow-poll.js";
+import { zillowApplicationsInternalRoutes } from "./zillow-applications.js";
 
 /**
  * Internal endpoints. "Localhost-only" is meaningless behind the tunnel (every
@@ -241,4 +242,9 @@ export async function internalRoutes(server: FastifyInstance): Promise<void> {
       return reply.send(result);
     },
   );
+
+  // ── Zillow applications (plan M5) ─────────────────────────────────────────
+  // Additive: its own module, same shared-secret preHandler (passed in rather
+  // than imported, so the two files stay acyclic).
+  await zillowApplicationsInternalRoutes(server, requireInternalSecret);
 }

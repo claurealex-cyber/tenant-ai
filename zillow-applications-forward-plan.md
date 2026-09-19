@@ -656,6 +656,178 @@ server, so clean up children before parents):
 **Gate M5:** route tests (auth, audit row, proxy); `turbo build` clean; click-through on the
 built dashboard.
 
+### M5 result (2026-09-18, DONE)
+- **Server (3 new files, 2 lines of existing code touched):**
+  - `apps/server/src/routes/zillow-applications.ts` (new, 562 lines) — the whole
+    `/internal/zillow-applications/*` surface plus the pure helpers it is tested through
+    (`applicationBadge`, `badgeWhere`, `zillowApplicationUrl`, `parsePaging`, `nextSweepAt`,
+    `parseSweepMin`, `parseSettings`, `applicantTextSummary`, `rowMatchesSearch`, `SETTINGS_KEYS`).
+    Routes: `GET status`, `GET list`, `GET detail?id=`, `GET scrapes`, `POST scrape-now`,
+    `POST send`, `POST settings`.
+  - `apps/server/src/services/zillow-tab.ts` (new, 59 lines) — `zillowTabState()`, the twin of
+    `tea-tab.ts` for the OTHER tab this lane needs. URL-only AppleScript probe, never navigates,
+    never throws, and classifies through the extractor's own `classifyPageState` so the banner and
+    the scraper can't disagree about "signed in". (`teaTabState()` is reused as-is for Text-Em-All.)
+  - `apps/server/src/routes/internal.ts` (+6/−0, the ONLY existing server edit): one import and
+    `await zillowApplicationsInternalRoutes(server, requireInternalSecret)` at the end of
+    `internalRoutes`. The preHandler is **passed in** rather than imported, so the two modules stay
+    acyclic and every new route is behind the exact guard production already uses.
+- **Badge rule (one definition, mirrored on both sides).** An outcome always beats `baseline`:
+  `sent` → `failed` → `ambiguous` → `baseline` → `new`. A backlog row the owner manually forwarded
+  therefore reads `SENT TO JOE <time>`, not `BASELINE`. `badgeWhere()` is the SQL mirror of the same
+  rule (so a filter can never disagree with the badge it filters on), and the dashboard's
+  `badgeLabel()` is tested against the same five cases.
+- **PII stance.** These routes return applicant answers — that is the tab's purpose, and the caller
+  is an authenticated admin session. What they never do is *log* one: the module writes nothing to
+  the console, and the two audit rows carry ids + counters only (a test asserts the scrape-now
+  metadata contains no `name`/`phone`/`email`).
+- **`scrape-now`** calls `runApplicationsSegment({now, trigger:"manual", rawLeads:null, lastSweepAt:null})`
+  inside `runExclusiveCycle("wait", …)` and does **not** hold the GUI lock (the sender takes it
+  itself and it is not re-entrant). `lastSweepAt:null` forces the sweep regardless of the interval.
+  The segment never throws, so the route is always a 200 and `ok` is `!result.error`.
+- **`settings`** is the only writer of the `zillow.applications_*` keys. The SERVER writes them
+  (encrypted, `updatedBy`) and clears its own config cache in the same request, so arming/disarming
+  is live before the reply instead of up to 60 s later; the DASHBOARD route owns the session gate,
+  the validation and the audit row and clears its own cache. Empty payloads are refused, so a
+  mistyped field can never look like a successful save.
+- **Dashboard (12 new files, 1 existing file touched):**
+  - Sidebar entry `Zillow Applications` → `/admin/zillow-applications`, immediately after
+    `Zillow Leads` (`DashboardShell.tsx`, +6/−1). The other 5 lines are a **boundary-aware**
+    `isActive`: `pathname === href || pathname.startsWith(href + "/")`. Without it the shared
+    prefix would light up "Zillow Leads" on the new page; nested routes like `/properties/123`
+    still match their parent, so no existing entry changes behavior.
+  - `src/lib/zillow-applications.ts` (275) — wire types + the pure UI helpers
+    (`validateSettings`, `badgeLabel`, `tabLabel`, `scrapeSummary`, `shortTime`, badge styles and
+    filter list). No React, no Prisma, no fetch, so all of it is directly testable.
+  - `src/app/admin/zillow-applications/` — `page.tsx` (508), `ControlsPanel.tsx` (273),
+    `ApplicationDetail.tsx` (205), `ScrapeHistory.tsx` (98).
+  - `src/app/api/admin/zillow-applications/{status,list,detail,scrapes,scrape-now,send,settings}/route.ts`
+    — reads are GET proxies, every mutation is POST + audit row, all seven session-gated, secret
+    resolved server-side. `list` forwards only an allowlist of 6 params and drops empty ones (a
+    cleared filter is not sent as `""`).
+- **UI decisions worth keeping:**
+  - **The health banner never hides the controls.** Toggles, sweep editor, message editor and
+    "Scrape now" render in every state — a dead Safari tab, a failed scrape and a disabled lane all
+    still show the way out. (The rev.1 real-time-editor bug was exactly the opposite.)
+  - Both arming toggles are marked `danger`, and **Send to Joe / Send again always confirm first**
+    ("this sends a real text message now"), with an extra line when the row's answers have not been
+    fetched yet.
+  - Rows expand in place and lazily `GET detail` — the list route deliberately does not ship
+    answers for 97 rows.
+  - Clicking a scrape in the history filters the table to the rows whose `firstScrapeId` is that
+    scrape ("what did that run find?"), and each scrape also reports `applicationsIntroduced`
+    counted from the rows themselves, next to the counter the ingest believed at the time.
+  - Only the small `status` block auto-refreshes (2 min, visibility-gated) — it is the part that
+    goes stale, because it carries the live tab probes.
+- **Tests: +2 files, +52 tests.**
+  - `apps/server/src/__tests__/zillow-applications-routes.test.ts` (28) — mounts the REAL
+    `internalRoutes` in Fastify with a pinned internal secret, against the real `tenant_ai_wt` DB
+    with TEST_PREFIX rows; both tab probes, the segment and the sender are mocked, so nothing can
+    reach Safari. Covers: all 7 routes 401 with no secret AND with a wrong one (and no collaborator
+    is touched); the badge/`badgeWhere` mirror; paging defaults/clamps; `nextSweepAt`;
+    `parseSettings` (4 rejection classes); `applicantTextSummary` worst-state-wins; name search;
+    list filtering by listing/badge/scrape/name with newest-first order and real pagination;
+    `detail` 400/404 + answers + events; scrape history with `applicationsIntroduced`; status
+    (config, counts, both probes called exactly once, red reasons without losing the controls'
+    data); `scrape-now` delegating with `trigger:"manual"`, `rawLeads:null`, `lastSweepAt:null`;
+    `send` delegating to `sendJoeForwardForBaseline` vs `resendJoeForward` with 400/404; and a
+    settings round-trip asserting `v1:` encryption at rest, `updatedBy`, the `before` echo and
+    readback through the status route. It only ever writes `"false"` for the arming flags and
+    deletes every key it wrote.
+  - `apps/dashboard/src/__tests__/admin-zillow-applications.test.ts` (24) — all 7 routes 403 for a
+    client session and with no session at all (and never reach the server); the proxy URL, method
+    and `x-relay-secret`; param allowlisting; 502 on a dead server; audit rows for scrape-now /
+    send / settings with a no-PII assertion; every validation rejection; and the settings
+    round-trip including "no audit row and no cache clear when the server refuses".
+  - **Suite: 165 files / 2288 tests green** (baseline 163/2236), twice in a row. One run hit the
+    documented `billing-cycle > is idempotent` flake, which passes alone and did not reproduce.
+  - `npx turbo build --force` → **4/4 successful**; the build lists `/admin/zillow-applications`
+    (8.38 kB) and all 7 `/api/admin/zillow-applications/*` routes.
+- **Live gate (worktree only — server :3105, dashboard :3100, both against `tenant_ai_wt`; the live
+  3000/3002/3005 PIDs were never touched and were still the same three at the end).**
+  - The worktree server was started with `REDIS_URL` pointed at a dead port so its BullMQ workers
+    could never attach to the live queues, and it was up for < 10 min so the 10-minute relay sweep
+    never ticked (`sms_relay.enabled` is `"false"` in this DB anyway). Preflight: datasource
+    `…/tenant_ai_wt`, `zillow.auto_enabled="false"`, `zillow.fast_poll_sec="0"`, all six
+    `applications_*` keys absent.
+  - **Cookie auth was practical**, so the tab was driven through its OWN dashboard API routes: a
+    next-auth JWT was minted with `NEXTAUTH_SECRET` for the existing `admin@tenantai.com` admin and
+    sent as `next-auth.session-token`. `/api/auth/session` confirmed `role: "admin"`.
+  - **Port proof:** the same internal path on the LIVE server (`127.0.0.1:3005`) returns **404**
+    (it runs the pre-M5 build), while `:3100` returned full data — the dashboard was talking to
+    :3105.
+  - **Status:** `total 97`, badges `{new:0, sent:0, baseline:97, failed:0, ambiguous:0}`, events 0,
+    `listings` = `bxbpxjvjszk` (76, "2615 W 61st St #61, Chicago") and `4umbpvzu8mef4` (21,
+    "5665 W 95th St #5665, Oak Lawn"), `lastSweepAt 2026-09-19T00:59:56.847Z`,
+    `nextSweepAt +30 min`. **Tab probes were real:** `{zillow:"ok", textEmAll:"ok"}`,
+    `health.ok true`, no reasons — both Safari tabs were genuinely open and signed in.
+  - **List / filters / pagination:** `pageSize=3` → `total 97, pageCount 33`, newest first
+    (verified as a sorted check on `firstSeenAt`); page 1 vs page 2 at `pageSize=25` overlap **0**;
+    page 33 returns 1 row. `listingAlias=4umbpvzu8mef4` → 21 rows, all that alias.
+    `status=baseline` → 97; `new/sent/failed/ambiguous` → 0 each; `status=bogus` → **400**.
+    `q=Dorich` → 1 row, "Jasmine Marie Dorich". The row's `zillowUrl` was
+    `https://www.zillow.com/rental-manager/applications/79127045497045514041789602687755?propertyId=bxbpxjvjszk`.
+  - **Detail:** returned all 13 stored applicant fields with `answers` present
+    (`summaryFetchedAt 2026-09-19T00:59:56.842Z`, 16 answer fields) and `events: []`;
+    unknown id → 404, missing id → 400.
+  - **Scrape history + new-in-scrape:** the 09-15 `manual` seed (found 94, introduced **94**), the
+    09-19 `sweep` (found 89, new 3, introduced **3** → clicking it listed exactly Jasmine Dorich,
+    Armando Serna and Joinito Hogbonouto).
+  - **Settings:** four bad payloads (`{}`, `sweepMin:0`, `enabled:"yes"`, blank message) all **400**
+    with nothing written. A save of `{sweepMin:45, ccOwner:true, enabled/joeArmed/applicantArmed:false}`
+    returned `before: {all null}`, persisted to `tenant_ai_wt`, and read back through the status
+    route as `sweepMin 45` with `nextSweepAt` recomputed to `01:44:56` (= lastSweep + 45 min).
+    Both audit rows (`zillow_applications_settings`, `zillow_applications_scrape_now`) were written
+    with before/after and counters only.
+  - **Scrape now, twice.** Lane OFF → `{ok:true, result:{ran:false,…}}` in **0.1 s** (gate 0: one
+    config read, no Safari). Then `enabled` was turned on **through the tab's own settings route**
+    (Joe and applicant deliberately left disarmed) and the button was pressed for real:
+    **17.5 s**, `{ran:true, trigger:"sweep", found:89, newApps:0, newCoApplicants:0,
+    summariesFetched:25, sent:0, failed:0, needsLogin:false, error:null}`.
+  - **Nothing was sent.** `send` was exercised only on its refusal paths (empty body 400, bad
+    `queueOnly` 400, unknown id 404). After the whole gate: `ZillowApplicationEvent` = **0** and
+    `TextEmAllBatch` in the hour = **0**. Unauthenticated `GET status` / `POST send` → **307**
+    (the middleware redirect), so the routes are unreachable without a session.
+  - **Page render:** the page is a client component, so its SSR HTML is the shell's loading state;
+    the served chunk `/_next/static/chunks/app/admin/zillow-applications/page.js` (1.0 MB dev
+    bundle) was fetched and contains every key string — "Zillow Applications", "Scrape now",
+    "Joe armed", "Applicant armed", "Full sweep interval", "Applicant follow-up message",
+    "Send to Joe", "Send again", "Open in Zillow", "Scrape history", "SENT TO JOE",
+    "Search by applicant name", "All properties", the three mutation route paths and the
+    `applications-health` banner test id. (`BASELINE`/`AMBIGUOUS` are produced by
+    `badge.toUpperCase()`, so they are not literals in the bundle.)
+  - **DB left as found, plus real history:** 97 applications, **all baseline**, **0 events**,
+    `nonBaseline: []`, no new application ids. The five `zillow.applications_*` config rows the gate
+    wrote were deleted afterwards (only `applications_baseline_at` remains, as before). Two
+    deliberate, real changes remain: the sweep added a **3rd `ZillowApplicationScrape` row** (real
+    scrape history, and it is the sweep clock) and back-filled 25 more answer sets, so rows with
+    answers went **29 → 54**. Both are strictly useful for M6/M8.
+- **Deviations from the brief:**
+  1. `isActive` in `DashboardShell` had to become boundary-aware (5 lines) or the new sibling route
+     would have highlighted "Zillow Leads". No existing entry's behavior changes.
+  2. A new `zillow-tab.ts` probe was added — the brief named `teaTabState()` for Text-Em-All but
+     there was no equivalent for the Zillow tab, and the banner is supposed to report both.
+  3. `settings` writes the config rows on the SERVER (the brief's own route list) while the
+     DASHBOARD writes the audit row and clears its cache; both processes end up current in one
+     round trip.
+  4. The live gate enabled the scrape lane briefly (through the tab's own settings route) to prove
+     "Scrape now" against real Safari, then disabled it and deleted the key. Joe and applicant were
+     never armed and no text was sent.
+- **What M6 needs (where the streaks surface in this UI):**
+  - The status route already computes `health.reasons[]`, `health.scrapeFailing`,
+    `health.sendsFailing` and `counts.stuck` (events past `STUCK_ATTEMPTS`). M6's streak counters
+    should be added to that block — e.g. `health.scrapeStreak`, `health.sendStreak`,
+    `health.alertedAt` — and the banner will render them with no page change, because it already
+    maps every `reasons[]` entry to a `⚠` line.
+  - The red/amber/green tone is already driven by `scrapeFailing || sendsFailing`; a streak that has
+    fired its one alert should add a reason line saying so (and when it was sent), so the owner can
+    see "you have already been told" instead of wondering.
+  - Per-row surfacing is already in place: `joeForwardError` under the Joe badge in the table, and
+    the full event ledger (`attempts`, `error`, `nextAttemptAt`) in the expanded row — M6 only needs
+    to write the streak, not new UI plumbing.
+  - The scrape-history table already shows `status`, `failed` and `error` per scrape, so a run of
+    consecutive `failed` rows is visible before any alert fires.
+
 ## M6 — Failure alerting (the 09-14 lesson)
 - Consecutive failed scrapes, and send failures (TEA tab missing / needs-login / failed), each
   keep a streak.

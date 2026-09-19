@@ -32,6 +32,7 @@ const adminNavItems = [
   { label: "Survey Responses", href: "/admin/surveys", icon: "clipboard" },
   { label: "SMS Relay", href: "/admin/sms-relay", icon: "chat" },
   { label: "Zillow Leads", href: "/admin/zillow", icon: "briefcase" },
+  { label: "Zillow Applications", href: "/admin/zillow-applications", icon: "clipboard" },
   { label: "Home Search", href: "/admin/home-search", icon: "search" },
   { label: "Listings Explorer", href: "/admin/listings-explorer", icon: "grid" },
   { label: "Chicago Listings", href: "/admin/chicago-listings", icon: "grid" },
@@ -198,7 +199,10 @@ export default function DashboardShell({ children }: { children: React.ReactNode
 
   function isActive(href: string) {
     if (href === "/") return pathname === "/";
-    return pathname.startsWith(href);
+    // Boundary-aware prefix match: "/admin/zillow" must not light up for
+    // "/admin/zillow-applications" (sibling routes share a prefix). Nested
+    // pages like "/properties/123" still match their parent.
+    return pathname === href || pathname.startsWith(`${href}/`);
   }
 
   return (
