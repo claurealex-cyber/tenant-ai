@@ -8,6 +8,7 @@ process.env.PII_ENCRYPTION_KEY ||= "ab".repeat(32);
 import { PrismaClient, type Prisma } from "@prisma/client";
 import { initConfigResolver, clearConfigCache, encrypt, configDbKey } from "@tenant-ai/shared";
 import type { BroadcastResult, ProbeResult } from "../services/textemall-broadcast-api.js";
+import { prisma as appPrisma } from "../lib/prisma.js";
 import { EVENT_KIND, EVENT_STATUS, type StoredAnswers, type StoredApplicant } from "../services/zillow-applications-ingest.js";
 import {
   APPLICANT_BROADCAST_NAME,
@@ -705,13 +706,34 @@ describe("manual resend (M5 buttons)", () => {
 
 describe("D4/D6 guards", () => {
   it("no TextEmAllBatch / TextEmAllFire rows are ever written", async () => {
-    const before = [await prisma.textEmAllBatch.count(), await prisma.textEmAllFire.count()];
-    const row = await makeRow();
-    const joe = await makeEvent(row.id, EVENT_KIND.joeForward);
-    const appl = await makeEvent(row.id, EVENT_KIND.applicantFollowup, { applicantUserId: "ud", phones: [nextPhone()] });
-    await runApplicationSends({ eventIds: [joe.id, appl.id] }, depsWith(okSend(95001)));
-    await runApplicationSends({ eventIds: [joe.id] }, depsWith(() => ({ status: "failed", detail: "send 500" })));
-    expect([await prisma.textEmAllBatch.count(), await prisma.textEmAllFire.count()]).toEqual(before);
+    // Call-level guard on the SINGLETON the service actually uses. (A global
+    // row COUNT would be flaky here: several other zillow test files write
+    // TextEmAllBatch rows in parallel workers — M4, 2026-09-18.)
+    const touched: string[] = [];
+    const client = appPrisma as unknown as Record<string, unknown>;
+    const models = ["textEmAllBatch", "textEmAllFire"];
+    const originals = models.map((m) => [m, client[m]] as const);
+    for (const [m] of originals) {
+      Object.defineProperty(client, m, {
+        configurable: true,
+        get() {
+          touched.push(m);
+          throw new Error(`D4/D6 violation: the applications lane touched prisma.${m}`);
+        },
+      });
+    }
+    try {
+      const row = await makeRow();
+      const joe = await makeEvent(row.id, EVENT_KIND.joeForward);
+      const appl = await makeEvent(row.id, EVENT_KIND.applicantFollowup, { applicantUserId: "ud", phones: [nextPhone()] });
+      await runApplicationSends({ eventIds: [joe.id, appl.id] }, depsWith(okSend(95001)));
+      await runApplicationSends({ eventIds: [joe.id] }, depsWith(() => ({ status: "failed", detail: "send 500" })));
+    } finally {
+      for (const [m, value] of originals) {
+        Object.defineProperty(client, m, { configurable: true, writable: true, enumerable: true, value });
+      }
+    }
+    expect(touched).toEqual([]);
   });
 
   it("the module never references the other lanes' tables, senders or caps (static)", async () => {

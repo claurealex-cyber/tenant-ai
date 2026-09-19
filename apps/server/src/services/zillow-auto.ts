@@ -11,6 +11,7 @@ import { resolveBroadcastMethod } from "./delivery-method.js";
 import { fireTextEmAllTrigger } from "./textemall-trigger.js";
 import { withGuiLock } from "../lib/gui-lock.js";
 import { runExclusiveCycle } from "./zillow-cycle.js";
+import { runApplicationsSegment } from "./zillow-applications-segment.js";
 
 /**
  * Daily Zillow automation: import new leads, text status-`new` leads the
@@ -269,6 +270,42 @@ export interface CycleContext {
  * cycle mutex; this function itself takes no cycle/GUI lock at this level (S2).
  */
 export async function runZillowCycle(rec: RunRecorder, ctx: CycleContext): Promise<AutoRunResult> {
+  // The leads/applicant segments below are UNCHANGED — `leadsCycle` is verbatim
+  // the old body, and its return value (and the ZillowAutoRun row it wrote via
+  // `rec.finish`) is what this function returns, on every path including a throw.
+  const captured: { rawLeads: unknown[] | null } = { rawLeads: null };
+  try {
+    return await leadsCycle(rec, ctx, captured);
+  } finally {
+    // ── M4: the APPLICATIONS lane (zillow-applications-forward-plan.md, D6) ──
+    // Additive, off by default, and deliberately the LAST thing in the cycle:
+    // it runs after the existing segments have already recorded their outcome,
+    // still inside the whole-cycle mutex, WITHOUT the GUI lock (the segment
+    // takes `withGuiLock` itself for its Text-Em-All sends, and the lock is not
+    // re-entrant). `runApplicationsSegment` never throws; the extra try/catch is
+    // belt-and-braces so nothing here can alter the value above.
+    try {
+      const appsResult = await runApplicationsSegment({
+        now: ctx.now,
+        trigger: ctx.trigger,
+        rawLeads: captured.rawLeads,
+      });
+      if (appsResult.ran && (appsResult.error || appsResult.newApps || appsResult.sent)) {
+        console.log(
+          `[zillow-applications] trigger=${appsResult.trigger ?? "none"} found=${appsResult.found} new=${appsResult.newApps} coapp=${appsResult.newCoApplicants} sent=${appsResult.sent} failed=${appsResult.failed}${appsResult.error ? ` error=${appsResult.error}` : ""}`,
+        );
+      }
+    } catch (err) {
+      console.error(`[zillow-applications] segment threw (leads cycle unaffected): ${err}`);
+    }
+  }
+}
+
+async function leadsCycle(
+  rec: RunRecorder,
+  ctx: CycleContext,
+  captured: { rawLeads: unknown[] | null },
+): Promise<AutoRunResult> {
   const { now, day, slot, force, runHours, baseline } = ctx;
 
   // ── Import ──
@@ -279,7 +316,12 @@ export async function runZillowCycle(rec: RunRecorder, ctx: CycleContext): Promi
   try {
     // Poll cycles skip the raw-JSON snapshot (rev.5 M6 — hundreds/day otherwise);
     // scheduled/manual runs keep it as the audit trail.
-    importSummary = await runZillowImport({ persistRaw: ctx.trigger !== "poll" });
+    importSummary = await runZillowImport({
+      persistRaw: ctx.trigger !== "poll",
+      // Additive observer only (M4): hands this cycle's raw leads to the
+      // applications lane so it never re-scrapes. No leads behavior changes.
+      onRawLeads: (leads) => { captured.rawLeads = leads; },
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     importSummary = {

@@ -506,6 +506,134 @@ server, so clean up children before parents):
   without sending; the fast trigger fires only on a new id; sweep cadence is honored.
 - Full suite green (`npx vitest run`) and `npx turbo build --force` clean.
 
+### M4 result (2026-09-18, DONE)
+- **Built:** `apps/server/src/services/zillow-applications-segment.ts` (new, ~330 lines). One entry
+  point `runApplicationsSegment({now, trigger, rawLeads, lastSweepAt?, summaryChunk?}, deps?)` that
+  **never throws** and returns
+  `{ran, trigger, found, newApps, newCoApplicants, summariesFetched, sent, failed, needsLogin, stuck, error}`.
+  Also exports the pure helpers `applicationIdsFromLeads`, `pickStatusIds` and the constants
+  `SUMMARY_CHUNK = 25`, `DEFAULT_SWEEP_MIN = 30`, `SEND_LIMIT = 25`.
+  - **Gate 0:** reads `zillow.applications_enabled` FIRST. Off → returns the empty result after
+    exactly ONE config read: no other key, no Safari call, no DB read, no DB write.
+  - **Fast trigger:** `applicationIdsFromLeads(rawLeads)` (dedupes, uses `applicationIdFromLead`,
+    never touches the leads parser) → ids not in `ZillowApplication` → one
+    `runApplicationsExtraction({onlyApplicationIds: [{applicationId, listingAlias}], known})` →
+    `ingestApplicationsScrape(res, {trigger:"fast", rawLeads})`.
+  - **Sweep:** two phases per M2's note — `extract({statusFor: []})` (list-only, **no** status
+    calls, so `isViewed` is untouched for known rows) → `applicationsNeedingStatus(listRows)` →
+    `extract({statusFor: ids, known: knownApplicantPairs()})` → ingest as `sweep`. When nothing
+    needs a status call, the list-only result is ingested instead (advances `lastSeenAt` and still
+    lands the sweep row). `pickStatusIds` caps rows whose reason is `summary` (the baseline
+    backfill) at 25 per cycle and never caps `new`/`changed`/`retry`.
+  - **Sends:** `runApplicationSends({now, limit: 25, joeArmed, applicantArmed})` runs on **every**
+    enabled cycle, scrape or no scrape, so retries/backoff/ambiguity keep moving. Its `sent`/`failed`
+    are best-effort stamped onto the scrape row this cycle created.
+  - A fast trigger and a due sweep can both run in one cycle (fast first).
+- **Sweep bookkeeping (choice):** **no config key.** The clock is the newest
+  `ZillowApplicationScrape` row with `trigger = "sweep"` (`startedAt`). Nothing is written to
+  SystemConfig and `clearConfigCache()` is never called, so the shared 60 s config cache is never
+  flushed by this lane. A FAILED sweep still records a `sweep` row
+  (`recordApplicationsScrapeFailure`), so a signed-out Safari can never turn the sweep into a hot
+  loop. `applications_last_sweep_at` was therefore **not** added — the registry needed no change.
+- **Exact diff surface on existing code (2 files, 61 added lines, 1 line moved):**
+  - `apps/server/src/services/zillow-auto.ts` (+44/−1). `runZillowCycle`'s old body was renamed
+    verbatim to a private `leadsCycle(rec, ctx, captured)`; the exported `runZillowCycle` is now a
+    6-line wrapper: `try { return await leadsCycle(...) } finally { try { runApplicationsSegment(...) } catch {} }`.
+    Because the lane lives in a `finally` **after** `rec.finish` has already written the
+    `ZillowAutoRun` row, it cannot touch `status`, `attempts`, `leadsFound`, `leadsNew`,
+    `queuedSends`, `sentImmediate` or `error`, and it cannot change the returned value on ANY path,
+    including a throw (the original rejection propagates unchanged). The only other change is the
+    `runZillowImport(...)` call, which now also passes `onRawLeads`. Nothing inside `leadsCycle`
+    changed — no counter, no status, no error string, no return shape.
+  - `apps/server/src/services/zillow-import.ts` (+17/−1). One additive, optional
+    `opts.onRawLeads?: (leads: unknown[]) => void` observer, invoked right after a successful
+    extraction and wrapped in its own try/catch. Every existing caller (`/internal/zillow/import`)
+    passes nothing and gets the identical `ImportSummary` — the raw leads are deliberately NOT put
+    on the return value, so the HTTP route can never leak applicant PII.
+    *(Deviation: the brief said the cycle wiring would be the only edit; the cycle never actually
+    held the raw leads, so the plan's sanctioned "additive and optional signature change" was used
+    here rather than re-scraping.)*
+  - `apps/server/src/__tests__/zillow-application-forward.test.ts` (+29/−7, TEST ONLY). The M3
+    D4/D6 guard used a **global** `textEmAllBatch.count()`, which the new cycle tests (and
+    `zillow-auto`/`zillow-poll`, already) race against in parallel workers. It now swaps
+    `prisma.textEmAllBatch` / `prisma.textEmAllFire` for throwing getters around the two
+    `runApplicationSends` calls — parallel-safe and strictly stronger than counting rows.
+- **How isolation is proven:** `apps/server/src/__tests__/zillow-applications-cycle.test.ts`
+  (11 tests) mocks the segment module behind a swappable `lane.impl` and runs the FULL
+  `runDailyAutomation` five ways — lane no-op ("absent"), the real segment with the lane disabled,
+  a synchronous throw, a rejected promise, and a result reporting
+  `needsLogin + failed:3 + stuck:2 + error` — then asserts, with object equality:
+  the `AutoRunResult` (day/slot normalized), the `ZillowAutoRun` row's
+  `{status, attempts, leadsFound, leadsNew, queuedSends, sentImmediate, error}`, the
+  `sendSurveyBatch` calls and, on the textemall+api channel, the `sendBroadcastViaApi` calls
+  (same phones, same message) are **identical across all five**. Plus: the failing (`needs_login`)
+  cycle keeps its exact outcome under every variant; the lane adds no `ZillowAutoRun` /
+  `TextEmAllBatch` rows of its own; `isGuiBusy()` is false at the moment the lane is called; the
+  lane is called exactly once per cycle with this cycle's `now`/`trigger`; the cycle's raw leads
+  reach it; and it still runs when the import failed.
+  `apps/server/src/__tests__/zillow-applications-segment.test.ts` (28 tests, all collaborators
+  injected) covers: disabled → 1 config read, zero Safari, zero DB writes; `"false"` off; a
+  throwing config read; enabled+unarmed stores but passes `joeArmed:false/applicantArmed:false`;
+  the fast trigger firing only for unknown ids, skipping when none and when there are no raw leads;
+  the sweep interval (due / not due / `0` / garbage → 30); the two-phase `statusFor: []` → ids
+  flow; the 25-summary chunk cap over a 94-row backfill; the sender running when the scrape is
+  skipped AND after it failed; `needsLogin` propagation; and never-throws for extractor / ingest /
+  sender / sweep-clock failures, including all eight collaborators rejecting at once.
+- **Suite:** **163 files / 2236 tests green** (baseline 161/2197), twice in a row, zero failures —
+  the documented `billing-cycle` and `ZillowAutoRun.slot` flakes did not reproduce. The new cycle
+  file lives entirely in synthetic **year 2009** (zillow-auto 2001, zillow-poll 2003,
+  zillow-realtime-coexistence 2006) and deletes its rows in `afterAll`.
+  `npx turbo build --force --filter=@tenant-ai/server --filter=@tenant-ai/shared --filter=@tenant-ai/dashboard`
+  → 3/3 successful.
+- **Live gate (against `tenant_ai_wt`, from a throwaway `.mjs` over `dist/`):**
+  - Preflight: datasource `…/tenant_ai_wt`; `sms_relay.forward_to` = the owner's number;
+    `textemall.always_include_phone` unset → defaults to the owner; broadcast number 119107;
+    all three `applications_*` switches unset in the DB (the gate enabled the lane through the
+    registry's env-var fallback `ZILLOW_APPLICATIONS_ENABLED`, so **no config row was written** and
+    nothing stayed armed).
+  - **Run 1 — first sweep, both armed flags OFF: 17.3 s.** 7 listings, `found = 89`,
+    `partial = false`, 0 listing errors. `applicationsNeedingStatus` → the 25-row summary cap plus
+    3 genuinely new applications = **28 summaries fetched this cycle** (25 backfill + 3 new), so
+    `rowsWithAnswers` went 1 → 29 and the rest continue next sweep. It discovered **3 real new
+    applications** submitted since the 09-15 baseline seed, creating 6 events
+    (3 `joe_forward` pending, 3 `applicant_followup` `pending_contact`) — unarmed, so **0 sends**.
+    *(The brief expected 0 new apps; the 3 are real arrivals over the last 3 days, not a defect.)*
+  - **Run 2 — immediately after: 0.0 s.** `trigger: null`, no extraction, no new scrape row — the
+    30-minute sweep interval held; only the sender pass ran (unarmed, no-op).
+  - **Safety step before arming:** the 6 real events were deleted and the 3 real rows put back to
+    `baseline`, so no real applicant could ever be texted from this DB.
+  - **Run 3 — armed synthetic end-to-end, 2.2 s.** One synthetic non-baseline application
+    (`TEST-M4GATE-…`) whose `contactPhone` is the owner's number, with a `joe_forward` and an
+    `applicant_followup` event, then the segment with both flags armed. A hard guard refused to run
+    unless `forward_to` (and the CC number) resolved to the owner. Result
+    `{sent: 2, failed: 0, needsLogin: false, stuck: 0, error: null}` — **exactly 2 broadcasts**:
+    `joe_forward` → broadcast **36243399**, **1 recipient** (owner), and `applicant_followup` →
+    broadcast **36243400**, **1 recipient** (owner). Both events `sent` with `attempts = 1`, the
+    application row mirrored to `joeForwardStatus: "sent"` with the broadcast id, and **0**
+    `TextEmAllBatch` / `TextEmAllFire` rows written in the hour. No real applicant was ever a
+    recipient; the Safari tabs were only read, never navigated.
+  - **Cleanup:** the synthetic application + its 2 events deleted. `tenant_ai_wt` now holds
+    **97 applications (all `baseline`) / 0 events / 2 scrapes** (the original `manual` seed row plus
+    the gate's real `sweep` row, kept as scrape history for M5).
+- **Deviations from the brief:** (1) the additive `onRawLeads` observer on `runZillowImport`
+  (above); (2) sweep bookkeeping uses the newest `sweep` scrape row instead of a new config key, so
+  no registry change was needed; (3) the M3 D4/D6 count guard was made parallel-safe; (4) the first
+  sweep found 3 real new applications rather than 0.
+- **What M5 needs:**
+  - **"Scrape now":** `runApplicationsSegment({now, trigger: "manual", rawLeads: null, lastSweepAt: null}, {})`
+    from `../services/zillow-applications-segment.js` — passing `lastSweepAt: null` forces the sweep
+    regardless of the interval. It never throws; render `result.error`. It must be called WITHOUT
+    the GUI lock and ideally inside `runExclusiveCycle("wait", …)` so it can't overlap a poll cycle.
+  - **Row buttons (M3, unchanged):** `resendJoeForward(applicationId)` (queue only) and
+    `sendJoeForwardForBaseline(applicationId)` (queue + send now).
+  - **Status readout shape:** `ApplicationsSegmentResult` =
+    `{ran: boolean, trigger: "fast"|"sweep"|null, found, newApps, newCoApplicants, summariesFetched,
+    sent, failed, needsLogin: boolean, stuck, error: string|null}`. For a persistent readout use the
+    `ZillowApplicationScrape` table directly (`trigger`, `status`, `listings`, `found`, `newApps`,
+    `newCoApplicants`, `statusChanges`, `summariesFetched`, `eventsCreated`, `sent`, `failed`,
+    `partial`, `error`, `startedAt`, `finishedAt`); the newest `trigger: "sweep"` row is also the
+    sweep clock, so "next sweep" = `startedAt + applications_sweep_min`.
+
 ## M5 — Dashboard tab "Zillow Applications"
 - Sidebar entry right after "Zillow Leads" (`DashboardShell.tsx`), at
   `/admin/zillow-applications`.

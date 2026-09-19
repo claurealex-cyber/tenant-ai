@@ -141,7 +141,19 @@ export function zillowOutDir(): string {
  * row is created first so a crash still leaves an inspectable "running" row
  * (marked failed on the next run's stale check).
  */
-export async function runZillowImport(opts: { persistRaw?: boolean } = {}): Promise<ImportSummary> {
+export async function runZillowImport(
+  opts: {
+    persistRaw?: boolean;
+    /**
+     * Additive OBSERVER (M4, zillow-applications-forward-plan.md): hands the raw
+     * leadManagementTable objects to the caller so the applications lane can read
+     * `nextStep.link.url` without a second scrape. Purely optional — the return
+     * value and every existing code path are unchanged, and a throwing observer
+     * is swallowed so it can never break an import.
+     */
+    onRawLeads?: (leads: unknown[]) => void;
+  } = {},
+): Promise<ImportSummary> {
   if (importRunning) {
     throw new Error("an import is already running");
   }
@@ -156,6 +168,9 @@ export async function runZillowImport(opts: { persistRaw?: boolean } = {}): Prom
     const run = await prisma.zillowImportRun.create({ data: { status: "running" } });
     try {
       const extraction = await withGuiLock("zillow-safari-import", () => runZillowExtraction({ outDir: zillowOutDir(), persistRaw: opts.persistRaw }));
+      if (opts.onRawLeads) {
+        try { opts.onRawLeads(extraction.leads); } catch { /* observer must never break the import */ }
+      }
       const summary = await ingestLeads(run.id, extraction.leads);
       await prisma.zillowImportRun.update({
         where: { id: run.id },
