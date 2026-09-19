@@ -80,6 +80,25 @@ vi.mock("../services/textemall-broadcast-api.js", async (importOriginal) => {
 vi.mock("../services/textemall-ambiguity.js", () => ({ resolveAmbiguousBatches: vi.fn(async () => undefined) }));
 
 /**
+ * M6 alerting is neutralised here. The real-segment variants below deliberately
+ * make the lane FAIL, and the real alerter would write the production
+ * `zillow.applications_alert_state` row and (after 3 such runs) try to text the
+ * owner. This file is about the leads cycle, so it never lets that happen.
+ */
+vi.mock("../services/zillow-applications-alerts.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../services/zillow-applications-alerts.js")>();
+  return {
+    ...original,
+    observeApplicationsRun: vi.fn(async () => ({
+      scrape: { outcome: "idle" as const, streak: 0, action: "none" as const },
+      send: { outcome: "idle" as const, streak: 0, action: "none" as const },
+      delivered: [],
+      error: null,
+    })),
+  };
+});
+
+/**
  * The lane, swappable per test. `impl = null` runs the REAL segment (which then
  * reads the real `zillow.applications_enabled` through the mocked resolveConfig
  * above) — that is the "lane present but disabled" variant.

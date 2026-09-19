@@ -72,6 +72,7 @@ const {
   SETTINGS_KEYS,
   MAX_SWEEP_MIN,
 } = await import("../routes/zillow-applications.js");
+const { ALERT_STATE_KEY } = await import("../services/zillow-applications-alerts.js");
 
 const prisma = new PrismaClient();
 
@@ -493,6 +494,42 @@ describe("GET /internal/zillow-applications/status", () => {
     // The controls' own data is still there — the banner never replaces it.
     expect(body.config.sweepMin).toBe(30);
     expect(body.counts.total).toBeGreaterThan(0);
+  });
+
+  it("M6: reports the persisted streaks and says the owner has already been told", async () => {
+    const key = configDbKey("zillow", ALERT_STATE_KEY);
+    const original = await prisma.systemConfig.findUnique({ where: { key } });
+    // Healthy first: no streak reason, and the counters are zero.
+    const clean = (await get("/internal/zillow-applications/status")).json();
+    expect(clean.health.scrapeStreak).toBe(0);
+    expect(clean.health.sendStreak).toBe(0);
+    expect(clean.health.alertedAt).toBeNull();
+    expect(clean.health.reasons.some((r: string) => r.startsWith("Owner alerted"))).toBe(false);
+
+    const alertedAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const value = encrypt(
+      JSON.stringify({
+        scrape: { streak: 7, since: new Date(Date.now() - 3 * 3_600_000).toISOString(), alertedAt, cause: "error" },
+        send: { streak: 0, since: null, alertedAt: null, cause: null },
+      }),
+    );
+    try {
+      await prisma.systemConfig.upsert({ where: { key }, create: { key, value, updatedBy: "test" }, update: { value } });
+      const body = (await get("/internal/zillow-applications/status")).json();
+      expect(body.health.scrapeStreak).toBe(7);
+      expect(body.health.sendStreak).toBe(0);
+      expect(body.health.alertedAt).toBe(alertedAt);
+      expect(body.health.ok).toBe(false);
+      expect(body.health.reasons).toEqual(
+        expect.arrayContaining([expect.stringMatching(/^Owner alerted 2h ago — scrape failing for 7 runs \(since /)]),
+      );
+      // Still purely additive: the rest of the payload is unchanged.
+      expect(body.counts.total).toBeGreaterThanOrEqual(97);
+      expect(body.tabs).toEqual({ zillow: "ok", textEmAll: "ok" });
+    } finally {
+      if (original) await prisma.systemConfig.update({ where: { key }, data: { value: original.value } });
+      else await prisma.systemConfig.deleteMany({ where: { key } });
+    }
   });
 });
 

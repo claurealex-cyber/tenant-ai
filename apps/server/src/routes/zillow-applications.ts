@@ -8,6 +8,7 @@ import { resendJoeForward, sendJoeForwardForBaseline, DEFAULT_APPLICANT_MESSAGE,
 import { readApplicants, EVENT_STATUS, EVENT_KIND, type StoredApplicant } from "../services/zillow-applications-ingest.js";
 import { teaTabState } from "../services/tea-tab.js";
 import { zillowTabState } from "../services/zillow-tab.js";
+import { readAlertState, alertReasonLines } from "../services/zillow-applications-alerts.js";
 
 /**
  * `/internal/zillow-applications/*` — the read + control surface behind the
@@ -338,6 +339,10 @@ export async function zillowApplicationsInternalRoutes(
 
     // Read-only URL probes. Both are a few ms and never touch the page.
     const [zillowTab, teaTab] = await Promise.all([zillowTabState(), teaTabState()]);
+    // M6: the persisted failure streaks. `readAlertState` never throws, so a
+    // missing/corrupt state row degrades to "healthy" instead of a 500.
+    const alertState = await readAlertState();
+    const statusNow = new Date();
 
     const reasons: string[] = [];
     if (lastScrape?.status === "failed") reasons.push(`Last scrape failed: ${lastScrape.error ?? "unknown error"}`);
@@ -346,6 +351,9 @@ export async function zillowApplicationsInternalRoutes(
     if (events[EVENT_STATUS.failed]) reasons.push(`${events[EVENT_STATUS.failed]} send(s) failed`);
     if (events[EVENT_STATUS.ambiguous]) reasons.push(`${events[EVENT_STATUS.ambiguous]} send(s) could not be confirmed`);
     if (stuckEvents) reasons.push(`${stuckEvents} send(s) stuck past ${STUCK_ATTEMPTS} attempts`);
+    // "You have already been told" — without this the owner cannot tell an
+    // alert fired, and would not know whether to expect another one.
+    reasons.push(...alertReasonLines(alertState, statusNow));
 
     return reply.send({
       config: {
@@ -369,6 +377,15 @@ export async function zillowApplicationsInternalRoutes(
         ok: reasons.length === 0,
         scrapeFailing: lastScrape?.status === "failed",
         sendsFailing: !!(events[EVENT_STATUS.failed] || events[EVENT_STATUS.ambiguous] || stuckEvents),
+        // M6 streaks: consecutive FAILING RUNS per half, and when the one alert
+        // for the live streak(s) was sent (the newer of the two).
+        scrapeStreak: alertState.scrape.streak,
+        sendStreak: alertState.send.streak,
+        alertedAt:
+          [alertState.scrape.alertedAt, alertState.send.alertedAt]
+            .filter((v): v is string => !!v)
+            .sort()
+            .pop() ?? null,
         reasons,
       },
       now: new Date().toISOString(),

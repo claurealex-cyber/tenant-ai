@@ -16,6 +16,24 @@ export interface SupervisorRun {
   leadsNew: number;
   queuedSends: number;
 }
+/**
+ * M6, purely additive: the APPLICATIONS lane's own counters, fetched from
+ * `/internal/zillow-applications/status`. Optional — when it is absent (an
+ * un-restarted server, or the fetch failed) every existing line of this report
+ * is produced byte-for-byte as before.
+ */
+export interface SupervisorApplications {
+  enabled: boolean;
+  /** Consecutive failing runs, per half (M6 streaks). */
+  scrapeStreak: number;
+  sendStreak: number;
+  /** When the one alert for the live streak went to the owner. */
+  alertedAt: string | null;
+  /** Sends past their retry budget. */
+  stuck: number;
+  failedSends: number;
+  total: number;
+}
 export interface SupervisorStatus {
   enabled: boolean;
   runHours?: number[] | null;
@@ -25,6 +43,8 @@ export interface SupervisorStatus {
   last30Days: SupervisorRun[];
   deferredQueue: { depth: number; oldestAgeDays: number | null };
   schedulerOnline?: boolean;
+  /** M6 (optional, additive) — the Zillow Applications lane. */
+  applications?: SupervisorApplications | null;
 }
 export interface SupervisorReport {
   allClear: boolean;
@@ -33,6 +53,8 @@ export interface SupervisorReport {
 }
 
 export const DEFER_ALERT_DAYS = 3;
+/** Streak at which the applications lane is worth a line in this digest (M6). */
+export const APPLICATIONS_STREAK_ALERT = 3;
 const pad = (n: number) => String(n).padStart(2, "0");
 const hhmm = (h: number) => `${pad(h)}:00`;
 
@@ -94,6 +116,26 @@ export function buildSupervisorReport(status: SupervisorStatus | null, now: Date
     problems.push(
       `${status.deferredQueue.depth} queued survey texts, oldest waiting ${status.deferredQueue.oldestAgeDays} days — the send caps may be starved`,
     );
+  }
+
+  // ── M6: the applications lane, appended only. No existing line above or
+  // below is touched, and an absent/disabled lane contributes nothing at all.
+  const apps = status.applications;
+  if (apps?.enabled) {
+    const told = apps.alertedAt ? " (owner already texted)" : "";
+    if (apps.scrapeStreak >= APPLICATIONS_STREAK_ALERT) {
+      problems.push(
+        `Zillow applications: scraping has failed ${apps.scrapeStreak} runs in a row${told} — open the Zillow Rental Manager tab in Safari`,
+      );
+    }
+    if (apps.sendStreak >= APPLICATIONS_STREAK_ALERT) {
+      problems.push(
+        `Zillow applications: texts have failed ${apps.sendStreak} runs in a row${told} — open the Text-Em-All tab in Safari`,
+      );
+    }
+    if (apps.stuck > 0) {
+      problems.push(`Zillow applications: ${apps.stuck} application text(s) stuck past their retry budget`);
+    }
   }
 
   if (!problems.length) {

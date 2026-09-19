@@ -187,7 +187,16 @@ export interface ApplicationsStatus {
   nextSweepAt: string | null;
   scrapeRunning: boolean;
   tabs: { zillow: TabState; textEmAll: TabState };
-  health: { ok: boolean; scrapeFailing: boolean; sendsFailing: boolean; reasons: string[] };
+  health: {
+    ok: boolean;
+    scrapeFailing: boolean;
+    sendsFailing: boolean;
+    /** M6 streaks. Optional so an older server's payload still type-checks. */
+    scrapeStreak?: number;
+    sendStreak?: number;
+    alertedAt?: string | null;
+    reasons: string[];
+  };
   now: string;
 }
 

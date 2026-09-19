@@ -120,6 +120,14 @@ function spyDeps(cfg: Cfg, over: Record<string, unknown> = {}) {
     lastSweepAt: vi.fn(async (..._a: unknown[]) => null as Date | null),
     storedApplicationIds: vi.fn(async (..._a: unknown[]) => new Set<string>()),
     config: vi.fn(async (key: string) => cfg[key] ?? null),
+    // M6 alerting is injected here too: the real one would read/write
+    // SystemConfig and could text the owner from a unit test.
+    observeRun: vi.fn(async (..._a: unknown[]) => ({
+      scrape: { outcome: "idle", streak: 0, action: "none" },
+      send: { outcome: "idle", streak: 0, action: "none" },
+      delivered: [],
+      error: null,
+    })),
   };
   const merged = { ...base, ...over } as typeof base;
   return { deps: merged as unknown as ApplicationsSegmentDeps, ...merged };

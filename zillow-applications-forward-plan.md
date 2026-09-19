@@ -840,6 +840,149 @@ built dashboard.
 
 **Gate M6:** tests for streak → one alert → recovery; 50 failures give 1 alert.
 
+### M6 result (2026-09-18, DONE)
+- **One new service (514 lines) + one new test file (669 lines). Everything else is additive:
+  254 insertions / 1 deletion across 10 existing files**, and that single deletion is a type
+  line in the dashboard's wire types that gained three optional fields.
+  - `apps/server/src/services/zillow-applications-alerts.ts` (new) — the whole feature: the two
+    streaks, the state machine, the wording, the store and the delivery.
+  - `apps/server/src/services/zillow-applications-segment.ts` (+48/−0) — fact tracking at each
+    stage plus step 5, the alert call, inside its own try/catch. `ApplicationsSegmentResult`
+    gained ONE optional field (`alert?`), absent on a disabled run, so M4's `toEqual` contract
+    is unchanged.
+  - `apps/server/src/routes/zillow-applications.ts` (+17/−0) — `health.scrapeStreak`,
+    `health.sendStreak`, `health.alertedAt` and the "Owner alerted …" reason lines.
+  - `packages/shared/src/integrations.ts` (+11/−0) — the one new key.
+  - `apps/server/src/services/zillow-supervisor-report.ts` (+42/−0) and
+    `apps/server/scripts/zillow-auto-supervise.ts` (+32/−0) — the daily digest, see below.
+  - `apps/dashboard/src/lib/zillow-applications.ts` (+11/−1) — the wire type only. **No page
+    change was needed**: the banner already maps every `reasons[]` entry to a `⚠` line, exactly
+    as the M5 result predicted.
+  - `zillow-poll.ts` was READ, never touched. No existing lane's alerting, no relay behavior and
+    no stall tracker changed (D6).
+- **The alert rule as implemented.** Two INDEPENDENT streaks, each a little state machine over
+  `{streak, since, alertedAt, cause}`:
+  - Per cycle each half is classified `ok` / `fail` / `idle`.
+    - **scrape** — `fail` when a scrape was attempted and errored (which is also exactly when a
+      `status:"failed"` scrape row lands), `cause: "needs_login"` when the Zillow tab is signed
+      out; `ok` when an attempted scrape succeeded; **`idle` when no scrape ran this cycle**.
+    - **send** — `fail` on `needsLogin` (TEA tab), on `stuck > 0`, on `failed > 0 && sent === 0`,
+      or when the sender itself threw; `ok` on `sent > 0`; `idle` when nothing was due.
+      A PARTIAL success (`sent > 0` with some failures) is NOT a lane failure — the channel
+      demonstrably works.
+  - `idle` changes nothing. That is the load-bearing case: a sender-only cycle must not reset a
+    real scrape streak, and a quiet cycle must not count as a healthy send.
+  - `fail` → `streak++`, `since` pinned to the FIRST failure. The single alert fires when
+    `streak >= 3` **or immediately on any `needs_login`** (the 09-14 root cause: a human has to
+    go and sign in). `alertedAt` is then set and no second alert can fire in that streak, ever —
+    50 failures give 1 alert.
+  - `ok` → exactly one recovery note iff `alertedAt` was set, then the lane resets, so the NEXT
+    3-failure streak alerts again.
+  - `needs_login` outranks `error` as the streak's label, so a mixed streak still tells the owner
+    to go sign in.
+  - **One extra recovery path:** a send lane that alerted about a signed-out TEA tab and then has
+    nothing due to send could otherwise never recover. While in exactly that state, the cycle
+    probes `teaTabState()` (URL-only, milliseconds, no XHR); `ok` counts as the recovery.
+- **State is persisted, so a restart cannot spam.** One JSON blob in
+  `zillow.applications_alert_state`, encrypted at rest like every other config value.
+  It is read/written with a DIRECT `prisma.systemConfig` call rather than `resolveConfig`,
+  deliberately: it is written most cycles, and this way (a) a write is visible immediately
+  without `clearConfigCache()`, and (b) this lane never flushes the 60 s config cache that every
+  OTHER lane depends on. State is written BEFORE anything is sent, so a crash in between can only
+  under-alert (and the dashboard banner still shows it) — never re-alert.
+- **Recipient: the owner, never Joe.** `textemall.always_include_phone` (default +17084158984),
+  falling back to that hard-coded number when the key is missing or not E.164. The module does
+  not read `sms_relay.forward_to` at all, and a test pins its fallback constant to the forward
+  module's `DEFAULT_OWNER_CHECK_PHONE`. It also does not IMPORT from the forward module — it is
+  the thing that shouts when the rest of the lane is broken, so it owns its own 12-line
+  `formatChicago` and its own constant.
+- **No PII, by construction.** The text is built only from `lane + streak + since + a coarse
+  cause`. Raw error strings are never interpolated (an upstream message could in principle quote
+  a row), and nothing queries an application. Sanitized through `sanitizeForSms(…, 1600)`.
+- **Channel + fallbacks.** A Text-Em-All broadcast named `Ghem Applications Alert` (its own
+  name, so ambiguity resolution can never cross-match it with the Joe/applicant lanes), inside
+  `withGuiLock`. If TEA is what is down — `needs_login`, a failed send, an osascript throw, or no
+  owner phone — it falls back to `notifyOnMac`, and the dashboard banner is the always-on third
+  channel. `alertedAt` is recorded either way, so a dead channel cannot turn into spam.
+  `observeApplicationsRun` never throws; the segment catches it again anyway.
+- **Daily supervisor report: done additively.** `SupervisorStatus` gained an OPTIONAL
+  `applications` block and `buildSupervisorReport` appends up to three problem lines (scrape
+  streak ≥ 3, send streak ≥ 3, stuck texts) only when the lane is `enabled`. No existing line was
+  edited, and the all-clear line was deliberately left byte-identical — a test asserts that an
+  absent, null, healthy or DISABLED applications block produces the exact same message as before.
+  `zillow-auto-supervise.ts` fetches `/internal/zillow-applications/status` in a guarded second
+  request; any failure leaves the block undefined and the report exactly as it was.
+- **Tests: +1 file, +35 tests (29 new in the M6 file, 4 supervisor, 1 status route, 1 constant
+  pin). Suite: 166 files / 2323 tests green** (baseline 165/2288), no flakes on the run.
+  `npx turbo build --force` → **4/4 successful**.
+  - `zillow-applications-alerts.test.ts` — nothing reaches Safari (sender, notifier, GUI lock and
+    the tab probe are all injected). Covers: 2 failures → nothing, 3rd → exactly ONE alert;
+    50 failures → still 1; success → exactly one recovery, reset, and the next streak alerts
+    again; a second success is silent; `needs-login` on the Zillow tab and on the TEA tab each
+    alert on the FIRST occurrence and never again; the two streaks are fully independent
+    (scrape alert → scrape recovery → send alert, in that order, from one interleaved sequence);
+    the idle-send-lane tab-probe recovery; the pure helpers (`classifyRun`, `advanceLane`,
+    `parseAlertState` on junk/partial/corrupt, `agoLabel`, `alertReasonLines`).
+  - **Restart** is simulated for real: three separate `configAlertStore()` instances over the
+    same encrypted SystemConfig row (isolated test field key, deleted afterwards) — two failures
+    in "process 1", the 3rd in "process 2" alerts once, "process 3" sees streak 4 already alerted
+    and stays quiet. Also asserts `v1:` encryption at rest and that a corrupt row degrades to
+    healthy instead of throwing.
+  - **No PII** is asserted against a REAL synthetic `ZillowApplication` row in `tenant_ai_wt`
+    (name, phone, email, id, address) across all four texts of a full alert→recovery cycle on
+    both lanes; the row is deleted in `afterAll`.
+  - **Delivery cannot hurt anything:** TEA `needs_login` → `notifyOnMac` with detail
+    `text-em-all needs login`, still one alert, and the NEXT failure is silent; a sender that
+    REJECTS → banner, no throw; no owner phone AND a notifier that throws → `channel: "none"`,
+    no throw; a store that throws → reported in `error`, never raised.
+  - **M4 isolation still holds:** the segment hands the alerter this run's exact facts (including
+    `scrape.attempted: false` on a sender-only cycle); an alerter that THROWS leaves
+    `ran/trigger` intact with `error: "alerts: …"`; an alerter that reports its own error surfaces
+    it without losing the run; and the DISABLED lane never even asks (gate 0 is still one config
+    read and nothing else).
+  - Two existing test files were hardened rather than changed in meaning: `spyDeps` in the M4
+    segment test and a module mock in the M4 cycle test now neutralise alerting, because those
+    files deliberately make the lane fail and the real alerter would have written the production
+    state row and eventually tried to text.
+- **Live gate — two REAL texts, to the owner only (2026-09-18, ~20:46 CT).** Throwaway
+  `apps/server/m6-live-gate.mjs` against built `dist/` and `tenant_ai_wt` (asserted in the
+  script), driving the REAL `configAlertStore`, the REAL `sendBroadcastViaApi` and the real
+  signed-in Safari tab. Preflight: 97 apps / 0 events / 3 scrapes, owner resolved
+  `+17084158984`, `teaTabState() = "ok"`, zero pre-existing `Ghem Applications Alert` broadcasts.
+  1. **Three consecutive scrape failures → exactly ONE alert.** Runs 1 and 2 were silent
+     (`streak=1`, `streak=2`, `delivered=0`); run 3 fired. **Broadcast `36243458`**, channel
+     `textemall`, verified by `probeRecentBroadcasts` with a **single recipient `7084158984`**:
+     > Ghem Applications ALERT: Zillow application scraping has failed 3 runs in a row since
+     > Sep 18, 8:34 PM, so new rental applications are NOT being read. Fix: open the Zillow Rental
+     > Manager tab in Safari and check it is loaded and signed in. Nothing is lost - it retries
+     > once the tab is back. Automated alert, no reply needed.
+  2. **Failures 4 and 5 in the same streak sent NOTHING** (`streak=4`, `streak=5`,
+     `delivered=0`); persisted state showed `alertedAt` still pinned to the 3rd failure.
+  3. **One success → exactly ONE recovery note. Broadcast `36243459`**, single recipient
+     `7084158984`:
+     > Ghem Applications: RECOVERED. Zillow application scraping is working again as of
+     > Sep 18, 8:52 PM (had failed 5 runs since Sep 18, 8:34 PM). No action needed.
+     A second success sent nothing, and the persisted state was back to both lanes clean.
+  4. **Cleanup:** `zillow.applications_alert_state` deleted (0 rows), `tenant_ai_wt` back to
+     **97 applications / 0 events / 3 scrape rows** — the gate created no rows of its own (it
+     drove the alerter directly, so no scrape ran) — and the throwaway script was removed.
+     Joe was never texted (in this DB `sms_relay.forward_to` is the owner's number anyway), no
+     applicant was texted, the `tenant_ai` DB was never opened and no Safari tab was navigated.
+- **Deviations from the brief:**
+  1. **One JSON blob** (`applications_alert_state`) instead of three separate keys — one atomic
+     write per cycle, and the status route reads one row.
+  2. **Direct SystemConfig read/write instead of `resolveConfig`** — see above; using the cached
+     resolver would have meant calling `clearConfigCache()` on a shared cache every cycle.
+  3. **One optional field added to `ApplicationsSegmentResult`** (`alert?`), which the M4 tests'
+     `toEqual` tolerates because it is absent on a disabled run. It is what made the live gate
+     and the segment tests observable.
+  4. **A `teaTabState()` probe** was added for one narrow case (an idle send lane that already
+     alerted about a signed-out tab); without it that streak could never recover, and a future
+     real failure would then be silently swallowed by `alertedAt`.
+  5. The alerts module **duplicates** `formatChicago` and the owner fallback number rather than
+     importing them from `zillow-application-forward.ts`, so the alerter has no dependency on the
+     lane it reports on. A test pins the constant to the original.
+
 ## M7 — (dropped: D5, no ID verification)
 
 ## M8 — Live go-live (owner-visible steps)

@@ -13,6 +13,7 @@ import {
   recordApplicationsScrapeFailure,
 } from "./zillow-applications-ingest.js";
 import { runApplicationSends } from "./zillow-application-forward.js";
+import { observeApplicationsRun, type AlertRunOutcome } from "./zillow-applications-alerts.js";
 
 /**
  * M4 — the Zillow APPLICATIONS lane, packaged as ONE segment the poll cycle can
@@ -48,6 +49,10 @@ import { runApplicationSends } from "./zillow-application-forward.js";
  *     scrape part was skipped, so retries, backoff and ambiguity resolution keep
  *     moving. It takes `withGuiLock` itself, so the caller must NOT hold the GUI
  *     lock (it is not re-entrant).
+ *  5. ALERTS (M6) — `observeApplicationsRun` turns this run into the two
+ *     persisted failure streaks (scrape / send) and may text the OWNER once per
+ *     streak. Last step, inside its own try/catch: it can change what the owner
+ *     is TOLD, never what the cycle DOES.
  *
  * Sweep bookkeeping: the newest `ZillowApplicationScrape` row with
  * `trigger = "sweep"` IS the clock — `startedAt` is compared against
@@ -94,6 +99,11 @@ export interface ApplicationsSegmentResult {
   stuck: number;
   /** Everything that went wrong, joined. null = clean run. */
   error: string | null;
+  /**
+   * M6 alerting outcome for this run (streaks + anything actually sent to the
+   * owner). Absent on a disabled run — the lane is off, so nothing was observed.
+   */
+  alert?: AlertRunOutcome;
 }
 
 export interface ApplicationsSegmentDeps {
@@ -103,6 +113,8 @@ export interface ApplicationsSegmentDeps {
   needsStatus?: typeof applicationsNeedingStatus;
   knownPairs?: typeof knownApplicantPairs;
   send?: typeof runApplicationSends;
+  /** M6 failure alerting (never throws; injected in tests). */
+  observeRun?: typeof observeApplicationsRun;
   /** SystemConfig read (`zillow.<key>`). */
   config?: (key: string) => Promise<string | null>;
   /** Sweep clock source. */
@@ -266,6 +278,11 @@ export async function runApplicationsSegment(
   const rawLeads = Array.isArray(input.rawLeads) ? input.rawLeads : null;
   const chunk = Math.max(0, input.summaryChunk ?? SUMMARY_CHUNK);
   const last = { scrapeId: null as string | null };
+  // M6 facts. `attempted` is what makes a sender-only cycle NOT reset a real
+  // scrape streak; `failed` mirrors exactly the cases that land a
+  // `status:"failed"` scrape row.
+  const scrapeFacts = { attempted: false, failed: false, needsLogin: false };
+  const sendFacts = { sent: 0, failed: 0, stuck: 0, needsLogin: false, threw: false };
 
   const applyIngest = (res: Awaited<ReturnType<typeof ingestApplicationsScrape>>, trigger: SegmentScrapeTrigger) => {
     last.scrapeId = res.scrapeId;
@@ -283,6 +300,7 @@ export async function runApplicationsSegment(
       const unknown = linked.filter((l) => !known.has(l.applicationId));
       if (unknown.length) {
         const startedAt = new Date();
+        scrapeFacts.attempted = true;
         try {
           const res = await extract({
             onlyApplicationIds: unknown.map((u) => ({
@@ -295,12 +313,16 @@ export async function runApplicationsSegment(
           applyIngest(await ingest(res, { trigger: "fast", rawLeads, now, startedAt }), "fast");
         } catch (err) {
           out.needsLogin ||= isNeedsLogin(err);
+          scrapeFacts.failed = true;
+          scrapeFacts.needsLogin ||= isNeedsLogin(err);
           errors.push(`fast: ${detail(err)}`);
           await recordFailure(err, { trigger: "fast", now, startedAt }).catch(() => undefined);
         }
       }
     }
   } catch (err) {
+    scrapeFacts.attempted = true;
+    scrapeFacts.failed = true;
     errors.push(`fast: ${detail(err)}`);
   }
 
@@ -310,6 +332,7 @@ export async function runApplicationsSegment(
     const due = !lastSweep || now.getTime() - lastSweep.getTime() >= sweepMin * 60_000;
     if (due) {
       const startedAt = new Date();
+      scrapeFacts.attempted = true;
       try {
         // (a) list-only: NO status calls, so Zillow's isViewed flags are safe.
         const listRun: ApplicationsExtractResult = await extract({ statusFor: [] });
@@ -327,6 +350,8 @@ export async function runApplicationsSegment(
         }
       } catch (err) {
         out.needsLogin ||= isNeedsLogin(err);
+        scrapeFacts.failed = true;
+        scrapeFacts.needsLogin ||= isNeedsLogin(err);
         errors.push(`sweep: ${detail(err)}`);
         // A failed sweep STILL lands a `sweep` scrape row, so the clock advances
         // and a broken tab can never become a hot loop.
@@ -334,6 +359,8 @@ export async function runApplicationsSegment(
       }
     }
   } catch (err) {
+    scrapeFacts.attempted = true;
+    scrapeFacts.failed = true;
     errors.push(`sweep: ${detail(err)}`);
   }
 
@@ -344,9 +371,30 @@ export async function runApplicationsSegment(
     out.failed = sends.failed;
     out.stuck = sends.stuck;
     out.needsLogin ||= sends.needsLogin;
+    sendFacts.sent = sends.sent;
+    sendFacts.failed = sends.failed;
+    sendFacts.stuck = sends.stuck;
+    sendFacts.needsLogin = sends.needsLogin;
     await stampScrape(last.scrapeId, sends.sent, sends.failed);
   } catch (err) {
+    sendFacts.threw = true;
     errors.push(`send: ${detail(err)}`);
+  }
+
+  // ── 4. ALERTS (M6) — last, and fully contained ────────────────────────────
+  // The 09-14 incident was a cycle that "ran" while every send failed and
+  // nobody was told. This step observes what just happened, advances the two
+  // persisted streaks and may text the OWNER once. It never throws (its own
+  // contract) and is caught again here, so the segment's never-throws /
+  // never-breaks-the-leads-cycle guarantee is unchanged.
+  try {
+    out.alert = await (deps.observeRun ?? observeApplicationsRun)(
+      { scrape: { ...scrapeFacts }, send: { ...sendFacts } },
+      { now },
+    );
+    if (out.alert.error) errors.push(`alerts: ${out.alert.error}`);
+  } catch (err) {
+    errors.push(`alerts: ${detail(err)}`);
   }
 
   out.error = errors.length ? errors.join("; ").slice(0, 500) : null;

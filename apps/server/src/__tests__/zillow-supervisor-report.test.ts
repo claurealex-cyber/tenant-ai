@@ -41,4 +41,34 @@ describe("buildSupervisorReport", () => {
     expect(r.message).toMatch(/OFFLINE/); expect(r.message).toMatch(/Safari login/); expect(r.message).toMatch(/4 queued survey texts/);
     expect(r.message).not.toMatch(/trigger/i);
   });
+
+  // ── M6: the applications lane, purely additive ──
+  const apps = (over: Partial<NonNullable<SupervisorStatus["applications"]>> = {}) => ({
+    enabled: true, scrapeStreak: 0, sendStreak: 0, alertedAt: null, stuck: 0, failedSends: 0, total: 97, ...over,
+  });
+  it("an absent applications block changes NOTHING about the existing report", () => {
+    expect(buildSupervisorReport(base(), now).message).toBe("all clear (yesterday 3/3 scheduled runs ok)");
+    expect(buildSupervisorReport(base({ applications: null }), now).message).toBe("all clear (yesterday 3/3 scheduled runs ok)");
+    expect(buildSupervisorReport(base({ applications: apps() }), now).message).toBe("all clear (yesterday 3/3 scheduled runs ok)");
+  });
+  it("a disabled applications lane is never mentioned, however broken it looks", () => {
+    const r = buildSupervisorReport(base({ applications: apps({ enabled: false, scrapeStreak: 9, sendStreak: 9, stuck: 4 }) }), now);
+    expect(r.allClear).toBe(true);
+    expect(r.message).not.toMatch(/applications/i);
+  });
+  it("streaks past the threshold and stuck texts each add their own line", () => {
+    const r = buildSupervisorReport(
+      base({ applications: apps({ scrapeStreak: 7, sendStreak: 4, stuck: 2, alertedAt: "2001-06-16T08:00:00.000Z" }) }),
+      now,
+    );
+    expect(r.allClear).toBe(false);
+    expect(r.message).toMatch(/scraping has failed 7 runs in a row \(owner already texted\)/);
+    expect(r.message).toMatch(/texts have failed 4 runs in a row \(owner already texted\)/);
+    expect(r.message).toMatch(/2 application text\(s\) stuck/);
+    // The pre-existing digest is untouched next to it.
+    expect(r.message).toMatch(/^Zillow automation: /);
+  });
+  it("a streak below the threshold is not worth waking anyone", () => {
+    expect(buildSupervisorReport(base({ applications: apps({ scrapeStreak: 2, sendStreak: 2 }) }), now).allClear).toBe(true);
+  });
 });

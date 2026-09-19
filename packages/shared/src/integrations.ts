@@ -561,6 +561,17 @@ export const INTEGRATION_REGISTRY: IntegrationDef[] = [
         helpText: "true/false. Include textemall.always_include_phone on Joe forwards as a delivery check.",
       },
       {
+        // M6 failure alerting. Written by the lane itself (JSON blob), never by
+        // a human — it is listed so the key is discoverable and resolvable.
+        key: "applications_alert_state",
+        label: "Applications Alert Streaks",
+        envVar: "ZILLOW_APPLICATIONS_ALERT_STATE",
+        sensitive: false,
+        required: false,
+        helpText:
+          'Internal: JSON {"scrape":{...},"send":{...}} tracking consecutive scrape/send failures so the owner is alerted once per streak. Clear it to reset the streaks.',
+      },
+      {
         key: "applications_baseline_at",
         label: "Applications Baseline Stamp",
         envVar: "ZILLOW_APPLICATIONS_BASELINE_AT",
