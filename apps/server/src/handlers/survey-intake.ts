@@ -44,9 +44,13 @@ export async function resolvePublicBaseUrl(userId: string): Promise<string> {
 }
 
 /**
- * Return an existing unused, unexpired invite for this phone+property, or mint a
- * new one. Reusing keeps repeated texts from spamming new links and lets a
- * texter re-request the same link.
+ * Return the existing UNUSED invite for this phone+property — renewing its
+ * expiry if it had lapsed — or mint a new one. Reusing keeps repeated texts
+ * from spamming new links and lets a texter re-request the same link.
+ *
+ * "Unused" (not "unused and unexpired") is deliberate: it is the exact
+ * predicate of the partial unique index this table carries. See the comment in
+ * the body.
  */
 export async function createOrReuseSurveyInvite(
   propertyId: string,
@@ -54,29 +58,66 @@ export async function createOrReuseSurveyInvite(
   channel: string = "sms",
 ) {
   const now = new Date();
-  // The DB allows exactly ONE outstanding invite per phone+property (partial
-  // unique index SurveyInvite_phone_propertyId_outstanding_key — a race guard).
-  // So the outstanding row is reused whatever its channel; when survey_mode has
-  // flipped since it was minted, its channel is updated to what is being sent
-  // NOW. The row therefore always reads "current outstanding invite, last sent
-  // as <channel>"; per-send history lives in the OutboundRelayMessage ledger.
+  // The DB allows exactly ONE unused invite per phone+property (partial unique
+  // index SurveyInvite_phone_propertyId_outstanding_key — a race guard).
+  //
+  // ⚠ That index's predicate is `WHERE "usedAt" IS NULL` and NOTHING ELSE — it
+  // cannot reference expiry, because a partial index predicate must be
+  // IMMUTABLE and `now()` is not. So the lookup below MUST match that predicate
+  // exactly. It used to also require `expiresAt > now`, which made an unused
+  // invite that had EXPIRED invisible here while it still occupied the unique
+  // slot: the reuse missed, the create collided, and P2002 escaped through
+  // resolveSurveyLink → handleSurveyIntake → handleIncomingSms, so the texter
+  // got NO application link at all. Live outage 2026-09-03 → 2026-09-08, one
+  // week after the first invites were minted (SURVEY_INVITE_EXPIRY_DAYS = 7):
+  // every returning texter and caller silently got nothing.
+  //
+  // An expired-but-unused invite is therefore RENEWED in place (same token —
+  // any link already sent keeps working) rather than duplicated.
   const existing = await prisma.surveyInvite.findFirst({
-    where: { propertyId, phone, usedAt: null, expiresAt: { gt: now } },
+    where: { propertyId, phone, usedAt: null },
     orderBy: { createdAt: "desc" },
   });
   if (existing) {
-    if (existing.channel === channel) return existing;
-    return prisma.surveyInvite.update({ where: { id: existing.id }, data: { channel } });
+    const expired = existing.expiresAt <= now;
+    if (!expired && existing.channel === channel) return existing;
+    return prisma.surveyInvite.update({
+      where: { id: existing.id },
+      data: {
+        channel,
+        ...(expired ? { expiresAt: surveyInviteExpiry(now) } : {}),
+      },
+    });
   }
-  return prisma.surveyInvite.create({
-    data: {
-      token: generateSurveyToken(),
-      propertyId,
-      phone,
-      channel,
-      expiresAt: surveyInviteExpiry(now),
-    },
-  });
+  try {
+    return await prisma.surveyInvite.create({
+      data: {
+        token: generateSurveyToken(),
+        propertyId,
+        phone,
+        channel,
+        expiresAt: surveyInviteExpiry(now),
+      },
+    });
+  } catch (err) {
+    // Concurrent webhook retries can both miss the lookup and race into the
+    // create; the partial unique index is exactly the backstop that catches the
+    // loser. Re-read and renew instead of propagating — the caller needs a
+    // usable link, not a 500.
+    if ((err as { code?: string })?.code !== "P2002") throw err;
+    const raced = await prisma.surveyInvite.findFirst({
+      where: { propertyId, phone, usedAt: null },
+      orderBy: { createdAt: "desc" },
+    });
+    if (!raced) throw err;
+    return prisma.surveyInvite.update({
+      where: { id: raced.id },
+      data: {
+        channel,
+        ...(raced.expiresAt <= now ? { expiresAt: surveyInviteExpiry(now) } : {}),
+      },
+    });
+  }
 }
 
 /** SurveyInvite.channel value for rows that record a Google-Form send. */

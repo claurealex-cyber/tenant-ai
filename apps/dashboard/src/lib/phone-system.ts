@@ -68,7 +68,7 @@ export interface PhoneSystemStatus {
 }
 
 function serverPort(): number {
-  return parseInt(process.env.SERVER_PORT || "3001", 10);
+  return parseInt(process.env.SERVER_PORT || "3005", 10);
 }
 
 function proxyPort(): number {

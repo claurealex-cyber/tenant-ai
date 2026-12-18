@@ -57,6 +57,17 @@ rotate_log "$HOME/Library/Logs/tenant-ai-launch.log"
 echo "▶ Tenant AI launcher (production build)"
 echo
 
+# ServerMap pre-flight (~/ServerMap, ~/PORTS.md): every tenant-ai port must be free or held by
+# tenant-ai itself. If another project holds one, stop HERE: the cleanup below kills by process
+# name (next-server, caddy, tsx) and would otherwise take out another project's server.
+SERVERMAP="$HOME/ServerMap/servermap.py"
+if [ -f "$SERVERMAP" ]; then
+  /usr/bin/python3 "$SERVERMAP" guard tenant-ai --match 'tenant-ai' -q || {
+    echo "✗ Not starting: another project holds a tenant-ai port (above). Nothing was stopped."
+    echo "  See http://127.0.0.1:8740 — move that project with port-claim, then relaunch."
+    exit 3; }
+fi
+
 # 0. If a previous instance is running, stop it — relaunching means "restart".
 PIDFILE="$PROJECT_DIR/.launcher.pid"
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
@@ -101,11 +112,52 @@ for port in 3005 3006 3007 3008; do
 done
 
 # 1. Start Colima (the Docker daemon) if it isn't already up.
-if ! docker info >/dev/null 2>&1; then
-  echo "▶ Starting Colima (Docker daemon)… ~30s on a cold start"
-  colima start
-else
+#
+# The check that matters is `docker info`, NOT `colima start`'s exit code. Colima keeps its own
+# state file, and that file can outlive the VM: after the disk filled on 2026-09-03 the VM was
+# gone (no qemu/vz process, `colima status` → "error retrieving current runtime: empty value")
+# while `colima list` still said Running and `colima start` cheerfully answered
+# "already running, ignoring". This script then walked straight into
+# "Cannot connect to the Docker daemon at unix://…/docker.sock", 40 lines later and with no
+# indication of the real cause.
+#
+# So: start it, then PROVE it. If the proof fails, force a full stop/start once — that clears the
+# stale state without touching the VM's disk — and prove it again. Give up loudly rather than
+# continuing into a misleading error.
+#
+# ⚠ NEVER add `colima delete` to this recovery. It destroys the VM's disk image, and the pgdata /
+# redisdata / miniodata volumes live inside it — that is every tenant, application, lease and
+# payment record, with no undo. A wedged VM is recoverable; a deleted one is not.
+docker_ready() { docker info >/dev/null 2>&1; }
+
+wait_for_docker() {  # $1 = seconds
+  for _ in $(seq 1 "$1"); do
+    docker_ready && return 0
+    sleep 1
+  done
+  return 1
+}
+
+if docker_ready; then
   echo "✓ Docker daemon already running"
+else
+  echo "▶ Starting Colima (Docker daemon)… ~30s on a cold start"
+  colima start || true
+  if ! wait_for_docker 60; then
+    echo "⚠ Colima reported success but the Docker socket is not answering — stale VM state."
+    echo "▶ Forcing a clean Colima restart (the VM disk and your database volumes are untouched)…"
+    colima stop --force >/dev/null 2>&1 || true
+    colima start || true
+    if ! wait_for_docker 90; then
+      echo "✗ Docker is still unreachable after a forced Colima restart."
+      echo "  Diagnose before doing anything destructive:"
+      echo "      colima status; colima list; ls -la ~/.colima/default/docker.sock"
+      echo "  DO NOT run 'colima delete' — it destroys the VM disk, and pgdata (all tenant data)"
+      echo "  lives inside it. A wedged VM is recoverable; a deleted one is not."
+      exit 1
+    fi
+  fi
+  echo "✓ Docker daemon ready"
 fi
 
 # 2. Bring up the infra containers the apps depend on.
@@ -117,9 +169,11 @@ docker compose up -d postgres redis minio
 if lsof -nP -iTCP:3000 -sTCP:LISTEN >/dev/null 2>&1; then
   holders=$(docker ps --format '{{.Names}}\t{{.Ports}}' | awk -F'\t' '$2 ~ /:3000->/ {print $1}')
   if [ -n "$holders" ]; then
-    echo "▶ Port 3000 is held by container(s): ${holders//$'\n'/, } — stopping them"
-    echo "$holders" | xargs docker stop >/dev/null
-    sleep 2
+    # Another project's container. Never stop it from here (that is how Resonance's
+    # Invidious kept disappearing): report it and let the owner move with port-claim.
+    echo "✗ Port 3000 is held by container(s): ${holders//$'\n'/, } — not stopping another project's server."
+    echo "  See http://127.0.0.1:8740 and move it to a registered port."
+    exit 1
   fi
   if lsof -nP -iTCP:3000 -sTCP:LISTEN >/dev/null 2>&1; then
     echo "✗ Port 3000 is still in use by a non-Docker process:"
@@ -206,7 +260,8 @@ if [ -n "$PUBLIC_URL" ] && command -v ngrok >/dev/null 2>&1; then
   # old agent to release :4040, verify, and retry once.
   start_ngrok() {
     for attempt in 1 2; do
-      pkill -x ngrok 2>/dev/null || true
+      # Only OUR agent (this domain). `pkill -x ngrok` also killed other projects' tunnels.
+      pkill -f -- "--url=$ngrok_domain" 2>/dev/null || true
       for i in {1..10}; do lsof -nP -iTCP:4040 -sTCP:LISTEN >/dev/null 2>&1 || break; sleep 1; done
       echo "▶ Starting ngrok tunnel ($ngrok_domain → localhost:$WEB_TARGET) [attempt $attempt, log: $NGROK_LOG]…"
       (ngrok http --url="$ngrok_domain" "$WEB_TARGET" --log=stdout >> "$NGROK_LOG" 2>&1 &)
@@ -270,6 +325,164 @@ trap 'cleanup' EXIT
 ( cd apps/server && npm start ) &      pid_api=$!
 ( cd apps/dashboard && npm start ) &   pid_dash=$!
 ( cd apps/tenant-site && npm start ) & pid_site=$!
+# 11. PROVE the stack is reachable before claiming success.
+#
+# On 2026-09-03 the dashboard was bound to a single loopback address. `curl` prefers IPv6 and
+# reported everything healthy; Safari prefers IPv4 for `localhost` and got connection-refused. The
+# launcher said it was serving, the process was alive, and the site was unreachable. So the check
+# below tests BOTH loopback families on every port a browser might use -- the exact thing that
+# silently differed.
+verify_stack() {
+  local fail=0 code
+  for spec in "127.0.0.1:3000 dashboard(IPv4)" "[::1]:3000 dashboard(IPv6)" \
+              "127.0.0.1:3002 tenant-site(IPv4)" "[::1]:3002 tenant-site(IPv6)" \
+              "127.0.0.1:${SERVER_PORT:-3005} API"; do
+    local addr="${spec%% *}" name="${spec#* }"
+    code=$(curl -s -o /dev/null -w '%{http_code}' -m 4 "http://${addr}/" 2>/dev/null || echo 000)
+    if [ "$code" = "000" ]; then
+      echo "    ✗ $name  http://$addr  UNREACHABLE"
+      fail=1
+    else
+      echo "    ✓ $name  http://$addr  HTTP $code"
+    fi
+  done
+  return $fail
+}
+
+# The dashboard and tenant-site bind a dual-stack WILDCARD (`next start` with no -H), because a
+# single -H serves one address family and browsers need both -- binding either alone made Safari
+# unreachable on 2026-09-03. What keeps them off the LAN is therefore not the bind, it is the macOS
+# Application Firewall: `node` is listed "Block incoming connections" and stealth mode is on.
+#
+# That is a real control, but an invisible one -- a single "Allow" click on a macOS prompt silently
+# opens the admin UI to the network. Verified here so a change in posture is noticed at startup
+# rather than never.
+verify_lan_closed() {
+  local ip
+  ip=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null)
+  [ -z "$ip" ] && { echo "    · no LAN address — nothing to check"; return 0; }
+  local bad=0
+  for port in 3000 3002; do
+    # Test curl's EXIT STATUS, not its printed code. `-w %{http_code}` prints 000 on a failed
+    # connection AND exits non-zero, so a `|| echo 000` fallback concatenates into "000000" and
+    # every unreachable port reads as reachable -- the check then reports the exact opposite of
+    # the truth. (Caught by running it: it claimed both ports were open when both were closed.)
+    if curl -s -o /dev/null -m 3 "http://$ip:$port/" 2>/dev/null; then
+      echo "    ✗ :$port IS reachable from $ip — the admin UI is on your LAN"
+      bad=1
+    else
+      echo "    ✓ :$port not reachable from $ip (firewall blocking, as intended)"
+    fi
+  done
+  return $bad
+}
+
+echo "▶ Verifying the stack is reachable (both IPv4 and IPv6 loopback)…"
+for i in {1..30}; do
+  sleep 2
+  if verify_stack >/dev/null 2>&1; then break; fi
+done
+if verify_stack; then
+  echo "✓ All endpoints reachable on both loopback families"
+else
+  echo "⚠ Some endpoints are NOT reachable. The processes may be alive but bound to only one"
+  echo "  address family — a browser can fail while curl succeeds. Check the '-H' flags in"
+  echo "  apps/*/package.json: no -H means dual-stack, which is what browsers need."
+fi
+echo "▶ Verifying the LAN cannot reach the app ports…"
+if ! verify_lan_closed; then
+  echo "  ⚠ The macOS Application Firewall appears to be allowing inbound to node."
+  echo "    System Settings → Network → Firewall must be ON, and 'node' set to"
+  echo "    'Block incoming connections'. These ports bind a wildcard by necessity;"
+  echo "    the firewall is what keeps them private."
+fi
+echo
+
+# 12. GUI prerequisites: the signed-in Safari tabs the two relays drive.
+#     Neither integration has a browser of its own — both reach out through
+#     AppleScript into a logged-in Safari tab — so a missing tab is a silent,
+#     total outage that no restart could ever fix, because nothing in this
+#     launcher used to open one:
+#       · Zillow      → no tab ⇒ every scrape dies "load-timeout: page never
+#                       loaded (no page state)". 228 failed scrapes/day from
+#                       2026-09-03 to 09-08 while the servers looked healthy.
+#       · Text-Em-All → no tab ⇒ sendBroadcastViaApi returns "no text-em-all tab
+#                       open", so the individual relay silently falls back to the
+#                       OLD Messages.app path from the owner's phone. The API
+#                       toggle looks on, and nothing goes out over it.
+#
+#     Runs LAST (phones and dashboard are already serving) and is never fatal.
+#     Safari is launched with `open -g` so a Dock relaunch does not steal focus.
+# Generic: make sure Safari holds a signed-in tab for one GUI-driven integration.
+#   $1 label   $2 match substring   $3 URL to load   $4 "ready" glob
+# Reuse deliberately matches the BROAD host substring, not the deep path: a
+# signed-out session bounces to a login host (identity.zillow.com,
+# auth.text-em-all.com), which a path match would miss — so every relaunch would
+# strand the old tab and open another, piling up login tabs forever.
+ensure_safari_tab() {
+  local label="$1" match="$2" url="$3" ready="$4" href
+  osascript >/dev/null 2>&1 <<APPLESCRIPT || true
+tell application "Safari"
+  if (count of windows) is 0 then
+    make new document with properties {URL:"$url"}
+    return
+  end if
+  repeat with w in windows
+    repeat with t in tabs of w
+      if URL of t contains "$match" then
+        set URL of t to "$url"
+        return
+      end if
+    end repeat
+  end repeat
+  tell front window to make new tab with properties {URL:"$url"}
+end tell
+APPLESCRIPT
+
+  # Report where it actually LANDED, so a signed-out session is visible now
+  # instead of as silent send failures hours later. 60 s, not 30: these auth
+  # redirects are routinely slower than 30 s on a cold session.
+  for _ in {1..30}; do
+    sleep 2
+    href=$(osascript -e "tell application \"Safari\"
+      repeat with w in windows
+        repeat with t in tabs of w
+          if URL of t contains \"$match\" then return URL of t
+        end repeat
+      end repeat
+      return \"\"
+    end tell" 2>/dev/null || true)
+    case "$href" in
+      $~ready)
+        echo "    ✓ $label tab ready"
+        return 0 ;;
+      *login*|*signin*|*captcha*|*user/acct*|*auth0*)
+        echo "    ✗ $label tab is at a LOGIN page — sign in in Safari and leave the tab open."
+        return 1 ;;
+    esac
+  done
+  echo "    ⚠ $label tab did not finish loading in 60s — check Safari."
+  return 1
+}
+
+# Both integrations are driven through Safari, so BOTH need a signed-in tab:
+#   Zillow       → services/zillow-extract.ts  (scrapes the lead page)
+#   Text-Em-All  → services/textemall-broadcast-api.ts (authenticated XHR in the
+#                  logged-in tab; with no tab it returns "no text-em-all tab
+#                  open" and the individual relay silently falls back to the old
+#                  Messages.app path from the owner's phone).
+if ! pgrep -x Safari >/dev/null 2>&1; then
+  echo "▶ Launching Safari (background) — Zillow and Text-Em-All are driven through it…"
+  open -g -a Safari 2>/dev/null || true
+  sleep 3
+fi
+echo "▶ Checking the Safari tabs the relays depend on…"
+ensure_safari_tab "Zillow Rental Manager" "zillow.com" \
+  "https://www.zillow.com/rental-manager/lead-management" "*zillow.com/rental-manager*" || true
+ensure_safari_tab "Text-Em-All" "text-em-all" \
+  "https://app.text-em-all.com" "*app.text-em-all.com*" || true
+echo
+
 # zsh has no `wait -n`: poll the three children; the first one to die ends the
 # launcher with exit 1 so launchd relaunches the whole set.
 while sleep 5; do

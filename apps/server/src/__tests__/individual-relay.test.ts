@@ -18,10 +18,14 @@ vi.mock("../handlers/survey-intake.js", () => ({
   buildIntakeReply: () => "Apply here: https://x/apply",
 }));
 vi.mock("../routes/telnyx-sms.js", () => ({ rewriteForRelay: (t: string) => t }));
+// maybeIndividualLinkReply enqueues the real link delivery; the scheduler has no
+// registered jobs in unit tests, so stub it and assert on the enqueue instead.
+const mockAddJob = vi.fn();
+vi.mock("../jobs/scheduler.js", () => ({ addJob: (...a: unknown[]) => mockAddJob(...a) }));
 const mockBroadcast = vi.fn();
 vi.mock("../services/textemall-broadcast-api.js", () => ({ sendBroadcastViaApi: (...a: unknown[]) => mockBroadcast(...a) }));
 
-import { runIndividualRelay, individualTextEmAllEligible } from "../services/individual-relay.js";
+import { runIndividualRelay, individualTextEmAllEligible, maybeIndividualLinkReply } from "../services/individual-relay.js";
 const prisma = new PrismaClient();
 
 const okEdit = vi.fn(async () => ({ status: "ok" as const, count: 1, phones: ["+13125550199"] }));
@@ -168,5 +172,52 @@ describe("individualTextEmAllEligible — the toggle gate (inert by default)", (
     cfg["textemall.individual_test_numbers"] = "+17084158984, +13129752365";
     expect(await individualTextEmAllEligible("+17084158984")).toBe(true);
     expect(await individualTextEmAllEligible("+13125550100")).toBe(false);
+  });
+});
+
+describe("maybeIndividualLinkReply — no relay text when Text-Em-All takes the link", () => {
+  // This used to return an "…We're texting you the application link now."
+  // acknowledgement, which the Messages.app relay delivered FROM THE OWNER'S
+  // PERSONAL NUMBER while the link itself went out over Text-Em-All. Every
+  // first contact therefore produced one text from the owner's phone on top of
+  // the real link (live 2026-09-08). Owner decision: drop the acknowledgement.
+  beforeEach(() => {
+    cfg["sms_relay.individual_channel"] = "textemall";
+    cfg["textemall.individual_trigger_armed"] = "true";
+    cfg["textemall.individual_test_numbers"] = "";
+    mockAddJob.mockReset();
+  });
+
+  it("eligible number → enqueues the link and emits NOTHING to send", async () => {
+    const r = await maybeIndividualLinkReply(
+      { id: "p1", name: "Ghem LLC 1" },
+      "+13125551234",
+      "Hi there!",
+    );
+    expect(r).not.toBeNull();
+    // The delivery seam bails on either of these, so no relay message is built.
+    expect(r!.shouldRespond).toBe(false);
+    expect(r!.replies).toEqual([]);
+    // …but the link IS still on its way via Text-Em-All — silence here must not
+    // mean the prospect gets nothing.
+    expect(mockAddJob).toHaveBeenCalledTimes(1);
+    expect(mockAddJob.mock.calls[0][0]).toBe("individual-relay");
+    expect(mockAddJob.mock.calls[0][1]).toMatchObject({ callerPhone: "+13125551234" });
+  });
+
+  it("the greeting is NOT smuggled back out as a reply", async () => {
+    const r = await maybeIndividualLinkReply(
+      { id: "p1", name: "Ghem LLC 1" },
+      "+13125551235",
+      "Custom greeting that must not be texted",
+    );
+    expect(JSON.stringify(r)).not.toContain("Custom greeting");
+    expect(JSON.stringify(r)).not.toContain("texting you the application link");
+  });
+
+  it("INELIGIBLE number → null, so the caller still sends its own link reply", async () => {
+    cfg["sms_relay.individual_channel"] = "relay"; // channel off
+    const r = await maybeIndividualLinkReply({ id: "p1", name: "Ghem LLC 1" }, "+13125551236", null);
+    expect(r).toBeNull();
   });
 });

@@ -72,7 +72,12 @@ server.register(internalRoutes);
 registerShutdownHandlers(() => server.close());
 
 const port = parseInt(process.env.SERVER_PORT || "3001", 10);
-const host = process.env.SERVER_HOST || "0.0.0.0";
+// Loopback by default. Every documented consumer of this port is local — the Caddy proxy
+// (ops/Caddyfile: `reverse_proxy 127.0.0.1:3005`), the dashboard's proxyToServer, and the ngrok
+// agent, which runs on this machine and terminates TLS before it gets here. A wildcard bind put
+// the API on the LAN for no consumer's benefit. Override SERVER_HOST only for a deployment that
+// genuinely needs off-box access, and put something in front of it if you do.
+const host = process.env.SERVER_HOST || "127.0.0.1";
 
 try {
   await server.listen({ port, host });

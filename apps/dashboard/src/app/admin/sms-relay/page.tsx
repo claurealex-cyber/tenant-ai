@@ -53,6 +53,14 @@ export default function SmsRelayPage() {
   const [individual, setIndividual] = useState<{ channel: "relay" | "textemall"; armed: boolean; testNumbers: string; group: string } | null>(null);
   const [broadcastMethod, setBroadcastMethod] = useState<"api" | "form" | null>(null);
   const [testNumbersDraft, setTestNumbersDraft] = useState("");
+  // Effective-path readout from the SERVER (the same predicates the runtime
+  // uses), including the live Text-Em-All browser-session state. Without this
+  // the toggle below can read "Text-Em-All" while every send silently falls
+  // back to the relay because no signed-in Text-Em-All tab is open.
+  const [routing, setRouting] = useState<{
+    individual?: { effective: string; caveats: string[] };
+    teaTab?: "ok" | "no_tab" | "needs_login";
+  } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -66,6 +74,8 @@ export default function SmsRelayPage() {
         const ind = await indRes.json();
         setIndividual(ind);
         try { const bm = await (await fetch("/api/admin/sms-relay/broadcast-method")).json(); setBroadcastMethod(bm.method); } catch {}
+        // Non-fatal: the readout is diagnostic, never a gate on rendering the toggle.
+        try { const r = await (await fetch("/api/admin/delivery-method")).json(); setRouting(r?.error ? null : r); } catch {}
         setTestNumbersDraft(ind.testNumbers || "");
       }
       if (intRes.ok) {
@@ -430,6 +440,27 @@ export default function SmsRelayPage() {
                     </div>
                     <span className="text-xs text-gray-400">Group: {individual.group}</span>
                   </div>
+                  {routing?.individual && (
+                    <div
+                      className={`mt-3 rounded-md border px-3 py-2 text-xs ${
+                        routing.teaTab && routing.teaTab !== "ok"
+                          ? "border-red-300 bg-red-50 text-red-800"
+                          : "border-gray-200 bg-gray-50 text-gray-600"
+                      }`}
+                      data-testid="individual-effective-path"
+                    >
+                      <div>
+                        <span className="font-medium">Actually sends via:</span> {routing.individual.effective}
+                      </div>
+                      {routing.individual.caveats.length > 0 && (
+                        <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                          {routing.individual.caveats.map((c) => (
+                            <li key={c}>{c}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
                   {individual.channel === "textemall" && (
                     <div className="mt-3 space-y-2">
                       <label className="flex items-center gap-2 text-xs text-gray-700">

@@ -27,9 +27,20 @@
 		}
 	}
 
+	# The dashboard binds ::1, not 127.0.0.1. `localhost` resolves to ::1 FIRST on macOS, and
+	# next-auth's login redirect targets http://localhost:3000 — with an IPv4-only bind the
+	# browser hits ::1, gets refused, and the dashboard is unreachable even though the process
+	# is healthy. ::1 is still loopback, so the LAN stays closed either way.
 	handle {
 		reverse_proxy 127.0.0.1:3000 {
 			header_up X-Forwarded-Proto https
+			# Next builds middleware redirects from the port it is BOUND to -- not from the Host
+			# header and not from NEXTAUTH_URL (verified by running a second instance on :3007,
+			# which redirected to https://localhost:3007/login). Behind this proxy that sends the
+			# browser to https://localhost:3000, where nothing serves TLS, and Chrome reports
+			# ERR_SSL_PROTOCOL_ERROR. This proxy is the only layer that knows the public hostname.
+			# Inert when the Location does not match, so it costs nothing on the paths that work.
+			header_down Location "^https?://localhost:3000(.*)$" "{$PUBLIC_URL}{1}"
 		}
 	}
 }
